@@ -32,8 +32,8 @@ doll share one license), so the rest can run unattended. Then:
    nor to a mirror) and is never printed or saved. HF_ENDPOINT picks a mirror, as in huggingface_hub; every file is
    still checked against its pinned SHA-256.
 2. The voice server in vendor/tts-engine/ (everything but main.py and the docs is git-ignored):
-     .venv/          Python 3.11 venv (3.12 works, untested): torch + torchaudio 2.9.1 (cu128 / cpu) +
-                     requirements-tts.txt
+     .venv/          Python 3.11 venv (3.12 works, untested): torch + torchaudio 2.9.1 (cu128 / cpu; on a Mac
+                     PyPI's build, CPU + Apple MPS) + requirements-tts.txt
      GPT-SoVITS/     upstream RVC-Boss/GPT-SoVITS at a pinned commit (MIT), with its pretrained models (HuBERT,
                      RoBERTa, ERes2NetV2 speaker model, G2PW, fastText language ID) and the Japanese user dictionary
                      its front-end builds on first use
@@ -590,10 +590,13 @@ def has_nvidia_gpu() -> bool:
 
 
 def pick_device(args: argparse.Namespace) -> str:
+    """The torch build to install. A Mac has one: PyPI's, which runs on the CPU and on Apple's GPU (MPS); the PyTorch
+    CPU index has no "+cpu" build for macOS, so --cpu cannot ask for one there (the server's own --device cpu keeps
+    it off the GPU)."""
+    if IS_MAC:
+        return "mac"
     if args.cpu or args.device == "cpu":
         return "cpu"
-    if IS_MAC:
-        return "mac"            # PyPI torch: CPU + Apple MPS
     if args.device == "cuda":
         return "cuda"
     return "cuda" if has_nvidia_gpu() else "cpu"
@@ -1615,11 +1618,12 @@ if bad:                  # installed but not importable: the distributions (name
                     dists.setdefault(m, []).append(dist.metadata["Name"] + "==" + dist.version)
     except Exception:
         pass
-cuda = False
+cuda = mps = False
 if "torch" in out:
     import torch
     cuda = torch.cuda.is_available()
-out["cuda"] = cuda
+    mps = bool(getattr(torch.backends, "mps", None) and torch.backends.mps.is_available())
+out["cuda"], out["mps"] = cuda, mps
 out["gpu"] = torch.cuda.get_device_name(0) if cuda else ""
 print(json.dumps({"ok": out, "bad": bad, "dists": dists}))
 """
@@ -1648,8 +1652,10 @@ def verify_imports(vpy: Path) -> dict:
         row("!! ", "imports", detail)
     else:
         ok = res["ok"]
-        gpu = f"CUDA OK on {ok['gpu']}" if ok.get("cuda") else "no CUDA (CPU)"
-        row("OK ", "imports", f"{len(ok) - 2} packages import; torch {ok.get('torch')}; {gpu}")
+        gpu = (f"CUDA OK on {ok['gpu']}" if ok.get("cuda") else "Apple GPU (MPS) OK" if ok.get("mps")
+               else "no CUDA (CPU)")
+        mods = sum(1 for k in ok if k not in ("cuda", "mps", "gpu"))
+        row("OK ", "imports", f"{mods} packages import; torch {ok.get('torch')}; {gpu}")
     return res
 
 
@@ -1739,9 +1745,10 @@ def check_launcher(engine: Path) -> None:
     hint = (f'settings.json needs  "tts_character": "{VOICE_ID}"  and  "services": {{"tts": '
             f'{json.dumps(block)}}}  (settings.example.json has both)')
     if not settings.is_file():
-        row("-- ", "launcher", "settings.json not found yet: the core setup (powershell -ExecutionPolicy Bypass -File "
-            "scripts\\setup_windows.ps1) creates it, or copy settings.example.json to settings.json; its \"services.tts\" "
-            "block starts this server on port 8002")
+        core = ("powershell -ExecutionPolicy Bypass -File scripts\\setup_windows.ps1" if IS_WIN else
+                "python3.11 scripts/setup_core.py")
+        row("-- ", "launcher", f"settings.json not found yet: the core setup ({core}) creates it, or copy "
+            "settings.example.json to settings.json; its \"services.tts\" block starts this server on port 8002")
         return
     try:
         cfg = json.loads(settings.read_text(encoding="utf-8-sig"))
@@ -1785,7 +1792,8 @@ def write_install_json(engine: Path, vpy: Path, device: str, probe: dict, args: 
         "installed_at": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
         "complete": not any(m.strip() == "!!" for m, _, _ in ROWS),   # every step so far succeeded
         "gpt_sovits": {"repo": GPT_SOVITS_GIT, "commit": GPT_SOVITS_COMMIT},
-        "torch": {"version": TORCH_VERSION, "variant": device, "cuda_available": bool(probe.get("ok", {}).get("cuda"))},
+        "torch": {"version": TORCH_VERSION, "variant": device, "cuda_available": bool(probe.get("ok", {}).get("cuda")),
+                  "mps_available": bool(probe.get("ok", {}).get("mps"))},
         "python": ".".join(map(str, py_version([str(vpy)]) or ())),
         "pretrained": {"repo": PRETRAINED_REPO, "revision": PRETRAINED_REV},
         "g2pw": {"repo": G2PW_REPO, "revision": G2PW_REV},
@@ -1871,8 +1879,9 @@ def main(argv: Optional[list[str]] = None) -> int:
                                              "build of GPT-SoVITS)")
     ap.add_argument("--engine-dir", type=Path, default=SOURCE_ENGINE, help="default: vendor/tts-engine")
     ap.add_argument("--device", choices=("auto", "cuda", "cpu"), default="auto",
-                    help=f"torch build: auto = {TORCH_CUDA_NAME} when an NVIDIA GPU is visible (Windows/Linux), else CPU")
-    ap.add_argument("--cpu", action="store_true", help="same as --device cpu")
+                    help=f"torch build: auto = {TORCH_CUDA_NAME} when an NVIDIA GPU is visible (Windows/Linux), else CPU; "
+                         "a Mac always gets PyPI's build, which runs on the CPU and on Apple's GPU (MPS)")
+    ap.add_argument("--cpu", action="store_true", help="same as --device cpu (no effect on a Mac)")
     ap.add_argument("--python", default=None, help="Python 3.11 (or 3.12) interpreter for the venv (default: the first "
                                                      "3.11 found: this one, py -3.11, python3.11; then 3.12)")
     ap.add_argument("--accept-voice-license", action="store_true",
