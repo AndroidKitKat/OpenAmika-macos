@@ -36,7 +36,7 @@ Requests are spoken one at a time, in the order they arrive; a request's sentenc
 interleaved with another request's. When a client disconnects, its requests that have not started
 (and the sentences not yet spoken) are dropped.
 
-    python main.py --port 8002 --host 127.0.0.1 [--device auto|cuda|cuda:1|cpu|mps] [--no-half]
+    python main.py --port 8002 --host 127.0.0.1 [--device auto|cuda|cuda:1|mps|cpu] [--no-half]
 """
 from __future__ import annotations
 
@@ -158,6 +158,7 @@ DROPOUT_MIN_UNITS = 6.0              # shorter texts: the estimate is too rough,
 # five such lines had 0.08 s, while every other take had 0.41 s or more. Such a take is synthesized again too.
 SILENT_TAKE_S = 0.2
 SEED_SPAN = 2 ** 32                  # upstream also seeds numpy, which takes 0 .. 2**32 - 1
+DEVICE_RE = re.compile(r"auto|cpu|mps|cuda(?::\d+)?")
 
 
 # ----------------------------------------------------------------------------- CLI
@@ -165,9 +166,10 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(description=SERVER_NAME)
     ap.add_argument("--port", type=int, default=8002)
     ap.add_argument("--host", default="127.0.0.1")
-    ap.add_argument("--device", default="auto", help="auto (cuda > mps > cpu), cuda, cuda:N, cpu or mps")
+    ap.add_argument("--device", default="auto", type=str.lower,
+                    help="auto (cuda, then mps, then cpu), cuda, cuda:N, mps (Apple Silicon) or cpu")
     ap.add_argument("--half", action=argparse.BooleanOptionalAction, default=None,
-                    help="fp16 inference (default: on for CUDA, off elsewhere)")
+                    help="fp16 inference (default: on for CUDA; CUDA only, see resolve_device)")
     ap.add_argument("--character", default=None, help="speaker to load at start (default: first in Speakers/)")
     ap.add_argument("--gpt-sovits-dir", type=Path, default=ENGINE_DIR / "GPT-SoVITS")
     ap.add_argument("--speakers-dir", type=Path, default=ENGINE_DIR / "Speakers")
@@ -208,6 +210,8 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     ap.add_argument("--cors", action="store_true", help="allow browser pages from any origin (local testing)")
     ap.add_argument("--verbose", action="store_true", help="show upstream GPT-SoVITS console output")
     args = ap.parse_args(argv)
+    if not DEVICE_RE.fullmatch(args.device):
+        ap.error(f"--device must be auto, cuda, cuda:N, mps or cpu (got {args.device!r})")
     for name in OPTIONS:
         try:
             setattr(args, name, check_option(name, getattr(args, name)))
@@ -557,6 +561,45 @@ def opus_bytes(pcm, sr: int, ffmpeg: str, bitrate: str) -> bytes:
     if p.returncode != 0 or not p.stdout:
         raise RuntimeError("ffmpeg failed: " + p.stderr.decode("utf-8", "replace").strip()[-300:])
     return p.stdout
+
+
+# ----------------------------------------------------------------------------- device
+def resolve_device(want: str, cuda_ok: bool, mps_ok: bool, half: Optional[bool]) -> tuple[str, bool, list[str]]:
+    """(torch device, fp16 or not, warnings) for --device ``want`` and --half ``half`` (None: the default).
+
+    auto takes the first of cuda, mps, cpu that is there; a device asked for that is not there falls back along the
+    same order. fp16 runs on CUDA only: torch has no fp16 for these models on CPU, and on Apple's MPS upstream's
+    v2Pro / v2ProPlus speaker-verification features fail in fp16 (kaldi fbank: "Unsupported dtype Half")."""
+    first = "cuda" if cuda_ok else "mps" if mps_ok else "cpu"
+    warnings: list[str] = []
+    if want == "auto":
+        dev = first
+    elif want == "cpu" or (want.startswith("cuda") and cuda_ok) or (want == "mps" and mps_ok):
+        dev = want
+    else:
+        dev = first
+        warnings.append(f"{want} requested but not available; using {dev}")
+    fp16 = dev.startswith("cuda") if half is None else half
+    if fp16 and not dev.startswith("cuda"):
+        warnings.append(f"fp16 is not supported on {dev}; using fp32")
+        fp16 = False
+    return dev, fp16, warnings
+
+
+def accel_options(device: str, no_cuda_graph: bool) -> dict[str, bool]:
+    """Upstream's accelerated GPT loop (CUDA graphs, FlashAttention) exists on CUDA only; elsewhere it is not asked
+    for, so its plain loop runs without upstream probing for it on every request."""
+    cuda = device.startswith("cuda")
+    return {"use_cuda_graph": cuda and not no_cuda_graph, "use_flash_attention": cuda}
+
+
+def apple_chip() -> str:
+    """The Apple Silicon chip's name ("Apple M1"), for /api/health on the mps device."""
+    try:
+        return subprocess.run(["sysctl", "-n", "machdep.cpu.brand_string"], capture_output=True, text=True,
+                              timeout=5).stdout.strip()
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
 
 
 # ----------------------------------------------------------------------------- upstream glue
@@ -948,35 +991,21 @@ class VoiceEngine:
         self._refs: dict[str, tuple[str, str]] = {}
 
     # ---- load ----
-    def _pick_device(self) -> tuple[str, bool]:
-        import torch
-        want = (self.args.device or "auto").lower()
-        mps = getattr(torch.backends, "mps", None)
-        if want == "auto":
-            dev = "cuda" if torch.cuda.is_available() else "mps" if (mps and mps.is_available()) else "cpu"
-        elif want.startswith("cuda") and not torch.cuda.is_available():
-            LOG.warning("CUDA requested but torch.cuda.is_available() is False; using CPU")
-            dev = "cpu"
-        elif want == "mps" and not (mps and mps.is_available()):
-            LOG.warning("MPS requested but not available; using CPU")
-            dev = "cpu"
-        else:
-            dev = want
-        half = self.args.half if self.args.half is not None else dev.startswith("cuda")
-        if dev == "cpu" and half:
-            LOG.warning("fp16 is not supported on CPU; using fp32")
-            half = False
-        return dev, bool(half)
-
     def load(self, character: Optional[str]) -> None:
         t0 = time.perf_counter()
         self.state = "loading"
-        self.notes = prepare_upstream(self.args.gpt_sovits_dir.resolve())
+        self.notes = prepare_upstream(self.args.gpt_sovits_dir.resolve())   # sets PYTORCH_ENABLE_MPS_FALLBACK first
         import torch
-        self.device, self.half = self._pick_device()
+        mps = getattr(torch.backends, "mps", None)
+        self.device, self.half, warnings = resolve_device(self.args.device, torch.cuda.is_available(),
+                                                          bool(mps and mps.is_available()), self.args.half)
+        for w in warnings:
+            LOG.warning(w)
         if self.device.startswith("cuda"):
             idx = torch.device(self.device).index or 0
             self.gpu = torch.cuda.get_device_name(idx)
+        elif self.device == "mps":
+            self.gpu = apple_chip()
         LOG.info("torch %s, device %s%s, %s", torch.__version__, self.device, f" ({self.gpu})" if self.gpu else "",
                  "fp16" if self.half else "fp32")
         with _Quiet(self.args.verbose) as q:
@@ -1206,8 +1235,7 @@ class VoiceEngine:
             "batch_threshold": 0.75, "split_bucket": True, "speed_factor": speed,
             "fragment_interval": a.fragment_interval, "seed": int(opts.get("seed", a.seed)),
             "parallel_infer": True, "repetition_penalty": a.repetition_penalty,
-            "streaming_mode": False, "return_fragment": False,
-            "use_cuda_graph": not a.no_cuda_graph, "use_flash_attention": True,
+            "streaming_mode": False, "return_fragment": False, **accel_options(self.device, a.no_cuda_graph),
         }
         if self.device.startswith("cuda"):
             import torch
@@ -1329,9 +1357,12 @@ class VoiceEngine:
         # /api/health runs this on the event loop thread, so it must never import torch (seconds while the worker is
         # still loading). The device turns to cuda only after the worker has imported torch and picked the GPU.
         torch = sys.modules.get("torch")
-        if torch is None or not self.device.startswith("cuda"):
+        if torch is None or self.device == "cpu":
             return {}
         try:
+            if self.device == "mps":     # unified memory: what this process holds on the GPU (no peak counter)
+                return {"vram_allocated_mb": round(torch.mps.current_allocated_memory() / 2**20),
+                        "vram_reserved_mb": round(torch.mps.driver_allocated_memory() / 2**20)}
             dev = torch.device(self.device)
             return {"vram_allocated_mb": round(torch.cuda.memory_allocated(dev) / 2**20),
                     "vram_reserved_mb": round(torch.cuda.memory_reserved(dev) / 2**20),
