@@ -358,14 +358,17 @@ p 0.33-0.98 per sentence).
 
 **Amika's voice on the same M1, measured on 2026-12-01** through the server (`tts_request_gateway`, turn mode, 24
 lines of 1-7.5 s of audio in English, Chinese and Japanese over 12 emotion tags, the old and the new server
-alternating twice; another worker was using the machine, load average 4-6):
+alternating twice, load average 1.6-2.6):
 
 | | PyTorch on MPS (before) | PyTorch on the CPU, BERT on MLX (now) |
 |---|---|---|
-| footprint when `/ping` says ok | 7.3-7.5 GB | 4.0-4.5 GB |
-| footprint after 24 lines | 9.5-9.8 GB, still growing (~40 MB a line) | 4.8-5.6 GB, flat after the first use of each emotion |
-| warm line, round trip | 1.86-1.93 s median | 1.06-1.10 s median (0.62 of before, paired by line) |
-| the Core ML generator | aborted the process in 22 of 30 starts (see below) | 0 of 30 |
+| footprint when `/ping` says ok | 7.1-7.5 GB | 4.4 GB |
+| footprint after 24 lines | 9.3-9.5 GB, still growing (~40 MB a line); peak 10.2 GB | 4.6-5.1 GB, flat after the first use of each emotion; peak 6.4-6.6 GB |
+| warm line, round trip | 1.69-1.73 s median | 1.38-1.39 s median (0.76 of before, paired by line) |
+| the Core ML generator, 30 starts with warm-up and five lines while other GPU work ran | aborted the process in 22 | 0 |
+
+A length the Core ML generator has not seen yet costs it 0.10-0.15 s once per process (every line above was new
+text); with its flexible-length model, which aborted, the warm lines took 1.06-1.10 s.
 
 Where the memory went before, and what changed (footprint by `footprint -p`, split by its categories): PyTorch's
 MPS backend keeps a compiled graph for every new input shape, in the process's heap, and almost every line brings
