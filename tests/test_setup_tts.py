@@ -274,6 +274,17 @@ def test_without_the_license_nothing_is_downloaded(hub):
     assert "her voice, her Live2D model and the paper doll" in rows[PAPER_DOLL][1]
 
 
+def test_the_terms_can_be_shown_without_being_accepted(hub, monkeypatch):
+    # OpenAmika.app shows these lines and passes --accept-voice-license only after the person accepts them there
+    asked = []
+    monkeypatch.setattr(st, "ask_voice_license", lambda: asked.append(1) or True)
+    rc, _rows, out = run(hub, "--print-voice-license")
+    assert rc == 0 and hub.requests == 0 and asked == []
+    assert out == st.voice_license_terms()
+    assert "personal use only, and you must be 18 or older" in out and st.LICENSE_URL in out
+    assert not (hub.engine / "Speakers").exists() and not hub.avatar.exists()
+
+
 def test_verify_finds_missing_and_damaged_files_and_a_rerun_repairs_them(hub):
     assert run(hub, "--accept-voice-license")[0] == 0
     voice, model, doll = installed(hub)

@@ -1372,15 +1372,20 @@ def check_paper_doll(d: Path) -> tuple[bool, str]:
 LICENSE_URL = f"{HF_SITE}/{VOICE_REPO}/blob/main/LICENSE"
 
 
+def voice_license_terms() -> str:
+    """Her license in short, as the console prompt and OpenAmika.app (--print-voice-license) show it."""
+    return (f"[voice] Amika's voice, her Live2D model and the paper doll that stands in for her helpers ({HF_SITE}/{VOICE_REPO}) are free under MekaHime's personal-use license:\n"
+            "          - personal use only, and you must be 18 or older (social media and fan merch up to US$1,000: see its creator rules)\n"
+            "          - no redistribution, re-hosting or resale of her voice, her Live2D model, the paper doll or their files\n"
+            "          - no training, fine-tuning or distilling other models on them\n"
+            "          - credit MekaHime visibly when you post videos or streams with her\n"
+            f"          full text: {LICENSE_URL}\n")
+
+
 def ask_voice_license() -> bool:
     """Show the license of her voice, her Live2D model and the paper doll in short on an interactive console and ask
     once."""
-    print(f"\n[voice] Amika's voice, her Live2D model and the paper doll that stands in for her helpers ({HF_SITE}/{VOICE_REPO}) are free under MekaHime's personal-use license:\n"
-          "          - personal use only, and you must be 18 or older (social media and fan merch up to US$1,000: see its creator rules)\n"
-          "          - no redistribution, re-hosting or resale of her voice, her Live2D model, the paper doll or their files\n"
-          "          - no training, fine-tuning or distilling other models on them\n"
-          "          - credit MekaHime visibly when you post videos or streams with her\n"
-          f"          full text: {LICENSE_URL}\n", flush=True)
+    print("\n" + voice_license_terms(), flush=True)
     try:
         answer = input("[voice] type yes to accept and download her voice, her Live2D model and the paper doll (anything else skips them for now): ")
     except (EOFError, KeyboardInterrupt):
@@ -1890,6 +1895,9 @@ def main(argv: Optional[list[str]] = None) -> int:
     ap.add_argument("--accept-voice-license", action="store_true",
                     help="accept the license of Amika's voice, her Live2D model and the paper doll (personal use, 18+) "
                          "without being asked")
+    ap.add_argument("--print-voice-license", action="store_true",
+                    help="print her license in short (what this script asks you to accept) and exit; installs nothing. "
+                         "OpenAmika.app shows it, and passes --accept-voice-license only after you accept it there")
     ap.add_argument("--verify", action="store_true",
                     help="check her voice, her Live2D model and the paper doll file by file (size + SHA-256) and the "
                          "voice server's files; download and install nothing")
@@ -1932,6 +1940,9 @@ def main(argv: Optional[list[str]] = None) -> int:
             stream.reconfigure(encoding="utf-8", errors="replace")  # type: ignore[attr-defined]
         except Exception:  # noqa: BLE001
             pass
+    if args.print_voice_license:
+        print(voice_license_terms(), end="", flush=True)
+        return 0
     if args.write_manifest:
         if args.voice_revision == VOICE_REV:
             ap.error("--write-manifest needs --voice-revision <the new commit of the repository>")
