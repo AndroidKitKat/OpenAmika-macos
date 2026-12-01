@@ -610,6 +610,7 @@ class Window:
     """speech/pet_window.py as the routes use it. Who may ask is the real rule; nothing opens."""
 
     is_local = staticmethod(pw.is_local)
+    SUPPORTED = True
 
     def __init__(self, ns):
         self.ns, self.calls, self.open, self.installed = ns, [], False, True
@@ -730,7 +731,7 @@ class RouteTests(unittest.IsolatedAsyncioTestCase):
         for ask in (Ask(client="192.168.1.20", host="192.168.1.5:53000"), Ask(x_forwarded_for="100.64.0.2"),
                     Ask(tailscale_user_login="someone@example.com"), Ask(host="evil.example:53000")):
             self.assertEqual(await self.ns["pet_state"](ask), {"supported": True, "local": False})
-        self.ns["os"].name = "posix"
+        self.window.SUPPORTED = False
         self.assertEqual(await self.ns["pet_state"](Ask()), {"supported": False, "local": True})
 
     async def test_only_her_own_page_on_this_pc_may_ask(self):
