@@ -611,6 +611,18 @@ def runtime_for(want: str, device: str, native: str) -> str:
     return native if want == native or (want == "auto" and device == "mps") else "torch"
 
 
+def torch_device_for(device: str, gpt_runtime: str, sovits_runtime: str) -> str:
+    """Where upstream's torch modules run. On the mps device with the GPT loop on MLX and the waveform generator on
+    Core ML, the CPU: what torch still runs there (BERT, the rest of SoVITS, the reference-clip models) sees a new input
+    shape on almost every request, and PyTorch's MPS backend keeps a compiled graph per shape for the life of the
+    process (her voice server grew by ~40 MB a line, to 8.7 GB after 36 lines; on the CPU it stays flat at 6.5 GB, and
+    the SoVITS stage is faster there: 0.63 against 0.99 s median)."""
+    if device == "mps" and runtime_for(gpt_runtime, device, "mlx") == "mlx" \
+            and runtime_for(sovits_runtime, device, "coreml") == "coreml":
+        return "cpu"
+    return device
+
+
 def engine_module(name: str) -> Any:
     """A module next to main.py, by path (the process works from the GPT-SoVITS checkout). Raises ImportError where
     its runtime (mlx, coremltools) is not installed."""
@@ -627,6 +639,32 @@ def install_mlx_gpt(model: Any) -> str:
     mod = engine_module("mlx_t2s")
     model.infer_panel_batch_infer = mod.MLXDecoder(model).infer_panel_batch_infer
     return f"mlx {mod.mx.__version__}"
+
+
+def process_footprint_mb() -> Optional[int]:
+    """This process's memory in MB, for /api/health: on macOS its physical footprint (what `footprint -p` and Activity
+    Monitor show; RSS leaves out GPU memory, which shares the RAM), on Linux its resident size; None elsewhere."""
+    try:
+        if sys.platform == "darwin":
+            import ctypes
+
+            class RUsageInfoV2(ctypes.Structure):     # <libproc.h> rusage_info_v2, up to ri_phys_footprint
+                _fields_ = [("uuid", ctypes.c_uint8 * 16)] + [(n, ctypes.c_uint64) for n in (
+                    "user_time", "system_time", "pkg_idle_wkups", "interrupt_wkups", "pageins", "wired_size",
+                    "resident_size", "phys_footprint")] + [("rest", ctypes.c_uint64 * 10)]
+
+            info = RUsageInfoV2()
+            libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+            if libc.proc_pid_rusage(os.getpid(), 2, ctypes.byref(info)) != 0:   # 2: RUSAGE_INFO_V2
+                return None
+            return round(info.phys_footprint / 2**20)
+        if sys.platform.startswith("linux"):
+            for line in Path("/proc/self/status").read_text().splitlines():
+                if line.startswith("VmRSS:"):
+                    return round(int(line.split()[1]) / 1024)
+    except (OSError, ValueError, AttributeError):
+        pass
+    return None
 
 
 def apple_chip() -> str:
@@ -1010,6 +1048,7 @@ class VoiceEngine:
         self.tts = None
         self.speaker: Optional[Speaker] = None
         self.device = "cpu"
+        self.torch_device = "cpu"       # where upstream's torch modules run (torch_device_for)
         self.half = False
         self.model_version = "?"
         self.notes: dict[str, str] = {}
@@ -1042,8 +1081,10 @@ class VoiceEngine:
             self.gpu = torch.cuda.get_device_name(idx)
         elif self.device == "mps":
             self.gpu = apple_chip()
-        LOG.info("torch %s, device %s%s, %s", torch.__version__, self.device, f" ({self.gpu})" if self.gpu else "",
-                 "fp16" if self.half else "fp32")
+        self.torch_device = torch_device_for(self.device, self.args.gpt_runtime, self.args.sovits_runtime)
+        LOG.info("torch %s, device %s%s, %s%s", torch.__version__, self.device, f" ({self.gpu})" if self.gpu else "",
+                 "fp16" if self.half else "fp32",
+                 f", torch modules on {self.torch_device}" if self.torch_device != self.device else "")
         with _Quiet(self.args.verbose) as q:
             try:
                 from TTS_infer_pack.TTS import TTS, TTS_Config  # noqa: F401  (upstream)
@@ -1088,7 +1129,7 @@ class VoiceEngine:
             try:
                 if self.tts is None:
                     cfg = self._TTS_Config({"custom": {
-                        "device": self.device, "is_half": self.half, "version": version,
+                        "device": self.torch_device, "is_half": self.half, "version": version,
                         "t2s_weights_path": str(sp.gpt_path), "vits_weights_path": str(sovits),
                         "bert_base_path": str(pm / "chinese-roberta-wwm-ext-large"),
                         "cnhuhbert_base_path": str(pm / "chinese-hubert-base"),
@@ -1172,7 +1213,7 @@ class VoiceEngine:
             dev = torch.device(self.device)
             if torch.cuda.memory_reserved(dev) - torch.cuda.memory_allocated(dev) > (768 << 20):
                 torch.cuda.empty_cache()
-        elif self.device == "mps":
+        elif self.torch_device == "mps":
             import torch
             torch.mps.empty_cache()
 
@@ -1412,13 +1453,13 @@ class VoiceEngine:
         # /api/health runs this on the event loop thread, so it must never import torch (seconds while the worker is
         # still loading). The device turns to cuda only after the worker has imported torch and picked the GPU.
         torch = sys.modules.get("torch")
-        if torch is None or self.device == "cpu":
+        if torch is None or self.torch_device == "cpu":
             return {}
         try:
-            if self.device == "mps":     # unified memory: what this process holds on the GPU (no peak counter)
+            if self.torch_device == "mps":     # unified memory: what this process holds on the GPU (no peak counter)
                 return {"vram_allocated_mb": round(torch.mps.current_allocated_memory() / 2**20),
                         "vram_reserved_mb": round(torch.mps.driver_allocated_memory() / 2**20)}
-            dev = torch.device(self.device)
+            dev = torch.device(self.torch_device)
             return {"vram_allocated_mb": round(torch.cuda.memory_allocated(dev) / 2**20),
                     "vram_reserved_mb": round(torch.cuda.memory_reserved(dev) / 2**20),
                     "vram_peak_mb": round(torch.cuda.max_memory_allocated(dev) / 2**20)}
@@ -1612,7 +1653,8 @@ class Server:
         e = self.engine
         return {"ok": e.state == "ready", "status": e.state, "error": e.error, "server": SERVER_NAME,
                 "version": SERVER_VERSION, "gpt_sovits_commit": upstream_commit(self.args.gpt_sovits_dir.resolve()),
-                "device": e.device, "gpu": e.gpu, "half": e.half, "model_version": e.model_version,
+                "device": e.device, "torch_device": e.torch_device, "gpu": e.gpu, "half": e.half,
+                "model_version": e.model_version,
                 "character": e.speaker.id if e.speaker else None, "load_s": round(e.load_s, 2),
                 "warmup_s": round(e.warmup_s, 2), "uptime_s": round(time.time() - self.started),
                 "requests": e.requests, "pending": self.pending, "ffmpeg": self.ffmpeg, "opus": self.opus_ok,
@@ -1620,7 +1662,8 @@ class Server:
                 "batch_size": self.args.batch_size, "trim_silence": self.args.trim_silence,
                 "ref_max_s": e.ref_max_s,
                 "dropout_guard": self.args.dropout_guard,
-                "dropout_retries": self.args.dropout_retries, "retries": e.retries, **e.notes, **e.vram()}
+                "dropout_retries": self.args.dropout_retries, "retries": e.retries, **e.notes, **e.vram(),
+                "footprint_mb": process_footprint_mb()}
 
     def _startup(self) -> None:
         e = self.engine
@@ -1635,7 +1678,8 @@ class Server:
             e.state = "ready"
             LOG.info("ready: %s", json.dumps({k: v for k, v in self.health().items()
                                                if k in ("device", "gpu", "half", "model_version", "character",
-                                                        "vram_allocated_mb", "vram_reserved_mb", "opus")}))
+                                                        "vram_allocated_mb", "vram_reserved_mb", "opus",
+                                                        "torch_device", "footprint_mb")}))
         except Exception as ex:  # noqa: BLE001
             e.state, e.error = "error", f"{type(ex).__name__}: {ex}"
             LOG.error("start-up failed: %s\n%s", e.error, traceback.format_exc())

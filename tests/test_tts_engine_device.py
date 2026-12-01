@@ -69,6 +69,25 @@ def test_apple_native_runtimes_run_only_on_apple_gpus_unless_asked(option, nativ
         engine.parse_args([f"--{option.replace('_', '-')}", "metal"])
 
 
+def test_torch_runs_on_the_cpu_where_apple_runtimes_carry_the_heavy_stages():
+    """On an Apple GPU with the GPT loop on MLX and the generator on Core ML, upstream's torch modules go to the CPU
+    (PyTorch's MPS backend keeps memory for every new input shape); a stage left on torch keeps them on MPS."""
+    assert engine.torch_device_for("mps", "auto", "auto") == "cpu"
+    assert engine.torch_device_for("mps", "mlx", "coreml") == "cpu"
+    assert engine.torch_device_for("mps", "torch", "auto") == "mps"
+    assert engine.torch_device_for("mps", "auto", "torch") == "mps"
+    for dev in ("cuda", "cuda:1", "cpu"):                     # Windows, Linux and plain CPUs keep what they had
+        assert engine.torch_device_for(dev, "auto", "auto") == dev
+
+
+def test_the_health_report_carries_the_process_footprint():
+    mb = engine.process_footprint_mb()
+    if sys.platform == "darwin" or sys.platform.startswith("linux"):
+        assert isinstance(mb, int) and 1 < mb < 1 << 20
+    else:
+        assert mb is None
+
+
 @pytest.mark.parametrize("package", ["mlx", "coremltools"])
 def test_apple_runtimes_are_installed_on_apple_silicon_only(package):
     from packaging.requirements import Requirement
