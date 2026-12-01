@@ -76,6 +76,7 @@ certs/
 vendor/tts-engine/*
 !vendor/tts-engine/main.py
 !vendor/tts-engine/mlx_t2s.py
+!vendor/tts-engine/mlx_bert.py
 !vendor/tts-engine/coreml_vocoder.py
 !vendor/tts-engine/requirements-tts.txt
 !vendor/tts-engine/README.md

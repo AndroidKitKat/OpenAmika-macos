@@ -84,7 +84,8 @@ from typing import Any, Callable, Optional
 
 ROOT = Path(__file__).resolve().parent.parent
 SOURCE_ENGINE = ROOT / "vendor" / "tts-engine"
-ENGINE_FILES = ("main.py", "mlx_t2s.py", "coreml_vocoder.py", "requirements-tts.txt", "README.md", "LICENSE", "THIRD_PARTY_NOTICES.md")
+ENGINE_FILES = ("main.py", "mlx_t2s.py", "mlx_bert.py", "coreml_vocoder.py", "requirements-tts.txt", "README.md", "LICENSE",
+                "THIRD_PARTY_NOTICES.md")
 IS_WIN = os.name == "nt"
 IS_MAC = sys.platform == "darwin"
 IS_LINUX = sys.platform.startswith("linux")

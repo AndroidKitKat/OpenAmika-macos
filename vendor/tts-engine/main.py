@@ -641,6 +641,17 @@ def install_mlx_gpt(model: Any) -> str:
     return f"mlx {mod.mx.__version__}"
 
 
+def install_mlx_bert(tts: Any) -> str:
+    """Replace upstream's Chinese BERT (1.24 GB in fp32) with mlx_bert.MLXBert: the 22 layers it reads, fp16 weights
+    on MLX (~600 MB, the same features, ~55 against ~105 ms per call on an M1's CPU), and let the torch model go.
+    Upstream never reloads BERT, so a speaker switch keeps it. Returns a note for /api/health."""
+    mod = engine_module("mlx_bert")
+    if type(tts.bert_model).__name__ != "MLXBert":     # engine_module loads a fresh module (and class) each time
+        tts.bert_model = tts.text_preprocessor.bert_model = mod.MLXBert(tts.bert_model)
+        gc.collect()
+    return f"mlx ({mod.LAYER} layers, fp16 weights)"
+
+
 def process_footprint_mb() -> Optional[int]:
     """This process's memory in MB, for /api/health: on macOS its physical footprint (what `footprint -p` and Activity
     Monitor show; RSS leaves out GPU memory, which shares the RAM), on Linux its resident size; None elsewhere."""
@@ -1202,6 +1213,7 @@ class VoiceEngine:
         self.model_version = str(self.tts.configs.version)
         a = self.args
         self._install_native("gpt_runtime", a.gpt_runtime, "mlx", lambda: install_mlx_gpt(self.tts.t2s_model.model))
+        self._install_native("bert_runtime", a.gpt_runtime, "mlx", lambda: install_mlx_bert(self.tts))
         self._install_native("sovits_runtime", a.sovits_runtime, "coreml", lambda: engine_module("coreml_vocoder").install(
             self.tts.vits_model, a.cache_dir.resolve() / "coreml", Path(sovits)))
         self.tts.empty_cache = self._empty_cache
