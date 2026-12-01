@@ -18,6 +18,7 @@ than one, no speaker conditioning, more than MAX_FRAMES frames) go to upstream's
 from __future__ import annotations
 
 import copy
+import hashlib
 import os
 import shutil
 from pathlib import Path
@@ -30,14 +31,16 @@ import coremltools as ct
 MIN_FRAMES, MAX_FRAMES = 16, 1500    # 50 frames per second: up to 30 s of audio in one call
 
 
-def install(vits_model: Any, cache_dir: Path, key: str) -> str:
-    """Put the Core ML generator in place of ``vits_model.dec``'s forward. ``key`` names the voice's weights (it
-    must change when they change). Returns a note for /api/health."""
+def install(vits_model: Any, cache_dir: Path, weights: Path) -> str:
+    """Put the Core ML generator in place of ``vits_model.dec``'s forward; ``weights`` is the SoVITS file it was
+    loaded from (a new or changed file is converted again). Returns a note for /api/health."""
     import torch
     dec = vits_model.dec
     if getattr(dec, "cond", None) is None:
         return "torch (this generator has no speaker conditioning)"
     channels, gin = int(dec.conv_pre.in_channels), int(dec.cond.in_channels)
+    st = weights.stat()
+    key = hashlib.sha1(f"{weights.resolve()}|{st.st_size}|{st.st_mtime_ns}".encode()).hexdigest()[:12]
     path = cache_dir / f"generator-{key}.mlpackage"
     if path.is_dir():
         how = "cached"

@@ -1107,10 +1107,8 @@ class VoiceEngine:
         self.model_version = str(self.tts.configs.version)
         a = self.args
         self._install_native("gpt_runtime", a.gpt_runtime, "mlx", lambda: install_mlx_gpt(self.tts.t2s_model.model))
-        st = Path(sovits).stat()
-        key = hashlib.sha1(f"{Path(sovits).resolve()}|{st.st_size}|{st.st_mtime_ns}".encode()).hexdigest()[:12]
         self._install_native("sovits_runtime", a.sovits_runtime, "coreml", lambda: engine_module("coreml_vocoder").install(
-            self.tts.vits_model, a.cache_dir.resolve() / "coreml", key))
+            self.tts.vits_model, a.cache_dir.resolve() / "coreml", Path(sovits)))
         self.tts.empty_cache = self._empty_cache
         self.tts.audio_postprocess = self._audio_postprocess
         if "Pro" in version and not getattr(self.tts, "is_v2pro", False):

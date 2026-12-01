@@ -56,6 +56,9 @@ envs\brain\Scripts\python.exe scripts\setup_tts.py     type yes to accept her li
   waits for `GET /ping` (models plus four warm-up lines, about 20 s on a GPU). `tts_url` points at it and
   `tts_character` (`MekaHime_Amika`) names the voice.
 - It needs about 2.5 GB of VRAM; `--cpu` installs a CPU build for machines without an NVIDIA GPU (slower).
+- On an Apple Silicon Mac (macOS 14+) the same command builds it for Apple's GPU: PyTorch on MPS, the GPT stage on
+  MLX and SoVITS's waveform generator on Core ML (real-time factor ~0.38 on an M1, about 4.5 GB of its memory).
+  Details and measurements: `vendor/tts-engine/README.md`.
 - Flags, the request contract in full, how it uses upstream and measurements: `vendor/tts-engine/README.md`.
 
 **One voice ships:** `MekaHime_Amika`, an old-vocabulary voice (the 67 V1 ids plus `happy4` and `sad4`, 69 clips).
