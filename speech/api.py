@@ -43,7 +43,7 @@ from avatar_cache import asset_response, model_response, versioned_reference
 import pet_window
 
 from silero_vad import load_silero_vad
-from utils.device import resolve_device, describe as describe_device
+from utils.device import mlx_ready, resolve_device, describe as describe_device
 
 import sys
 logger = logging.getLogger("yumeha")
@@ -170,7 +170,7 @@ class Language(str, Enum):
 
 
 _ASKED_DEVICE = os.getenv("YUMEHA_DEVICE", "auto")
-DEVICE = resolve_device(_ASKED_DEVICE, torch)
+DEVICE = resolve_device(_ASKED_DEVICE, torch, native=mlx_ready())
 MODEL_DIR = os.getenv(
     "YUMEHA_MODEL",
     os.path.join(os.path.dirname(__file__), "models"),
@@ -179,8 +179,12 @@ MODEL_DIR = os.getenv(
 logger.info(f"Loading the speech recognition model (SenseVoiceSmall) from {MODEL_DIR} on {DEVICE} "
             f"(speech_device {_ASKED_DEVICE}) ...")
 load_start = time.time()
-m, kwargs = SenseVoiceSmall.from_pretrained(model=MODEL_DIR, device=DEVICE)
-m.eval()
+if DEVICE == "mlx":                     # Apple Silicon: the same weights on MLX, the same inference() and text
+    from sensevoice_mlx import SenseVoiceMlx
+    m, kwargs = SenseVoiceMlx.from_pretrained(MODEL_DIR), {}
+else:
+    m, kwargs = SenseVoiceSmall.from_pretrained(model=MODEL_DIR, device=DEVICE)
+    m.eval()
 # The first call on a GPU builds its kernels (on a Mac, Metal compiles its shaders: seconds when its cache is cold):
 # one second of silence pays for that now instead of on her first heard sentence.
 m.inference(data_in=[torch.zeros(TARGET_FS)], language="auto", use_itn=True, ban_emo_unk=False, key=["warm-up"],

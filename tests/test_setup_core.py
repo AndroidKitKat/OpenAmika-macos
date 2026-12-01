@@ -99,7 +99,7 @@ def test_a_16_gb_mac_gets_her_eyes_and_an_8_gb_one_is_told_why_not():
 
 @pytest.mark.parametrize("device, speech, embedder, vision", [
     ("cuda", "cuda:0", {"device": "cuda", "dtype": "fp16"}, "cuda"),
-    ("mps", "mps", {"device": "mps", "dtype": "fp16"}, "mlx"),          # her eyes: MLX, Apple's own runtime
+    ("mps", "mlx", {"device": "mps", "dtype": "fp16"}, "mlx"),          # ears and eyes: MLX, Apple's own
     ("cpu", "cpu", {"device": "cpu", "dtype": "fp32"}, "cpu"),
 ])
 def test_settings_name_the_device_of_each_service(checkout, device, speech, embedder, vision):
@@ -171,16 +171,17 @@ def test_a_first_run_on_apple_silicon_writes_metal_settings(checkout, monkeypatc
     assert got["GPU"][0] == "OK" and "Apple M1, 16 GB unified memory" in got["GPU"][1] and "mps" in got["GPU"][1]
     assert got["speech recognition"] == ("OK", "speech on mps") and got["vision (her eyes)"] == ("OK", "vision on mps")
     cfg = json.loads((checkout / "settings.json").read_text("utf-8"))
-    assert (cfg["speech_device"], cfg["embedder"]["device"], cfg["embedder"]["dtype"]) == ("mps", "mps", "fp16")
+    assert (cfg["speech_device"], cfg["embedder"]["device"], cfg["embedder"]["dtype"]) == ("mlx", "mps", "fp16")
     assert cfg["vision"] == {**cfg["vision"], "enabled": True, "device": "mlx"}
     assert got["vision model"] == ("OK", "mlx-community/Qwen3-VL-2B-Instruct-4bit")       # the MLX build is fetched
     assert Path(cfg["speech_python"]).parts == ("envs", "speech", "bin", "python")
 
 
+@pytest.mark.parametrize("key, folder, module", [("speech", "speech", "mlx_audio"), ("vision", "vision", "mlx_vlm")])
 @pytest.mark.parametrize("device, native", [("mps", True), ("cuda", False), ("cpu", False)])
-def test_her_eyes_get_mlx_on_apple_silicon_only(checkout, monkeypatch, device, native):
-    make_envs(checkout, "vision")
-    vpy = core.env_python(checkout / "envs" / "vision")
+def test_her_ears_and_eyes_get_mlx_on_apple_silicon_only(checkout, monkeypatch, key, folder, module, device, native):
+    make_envs(checkout, folder)
+    vpy = core.env_python(checkout / "envs" / folder)
     monkeypatch.setattr(core, "make_env", lambda folder, base_py: (vpy, "created"))
     monkeypatch.setattr(core, "ensure_torch", lambda *a: None)
     pips, asked = [], []
@@ -191,11 +192,16 @@ def test_her_eyes_get_mlx_on_apple_silicon_only(checkout, monkeypatch, device, n
         return {"ok": {"torch": "2.10.0", "_cuda_ok": True, "_mps_ok": True, "_gpu": "GPU"}, "bad": {}, "broken": {}}
 
     monkeypatch.setattr(core, "probe", probe)
-    core.ensure_env("vision", [], device, core.argparse.Namespace(check=False, reinstall=False))
+    core.ensure_env(key, [], device, core.argparse.Namespace(check=False, reinstall=False))
     files = [Path(a).relative_to(checkout).as_posix() for a in pips[0] if a.endswith(".txt")]
-    assert files == ["vision/requirements.txt"] + (["vision/requirements-mlx.txt"] if native else [])
-    assert ("mlx_vlm" in asked[-1]) is native
-    assert ("requirements-mlx.txt" in rows()["vision (her eyes)"][1]) is native
+    assert files == [f"{folder}/requirements.txt"] + ([f"{folder}/requirements-mlx.txt"] if native else [])
+    assert (module in asked[-1]) is native
+    assert ("requirements-mlx.txt" in rows()[core.ROW_NAMES[key]][1]) is native
+
+
+def test_her_memory_gets_no_mlx(checkout):
+    """bge-m3 on MLX gave the same vectors as PyTorch but was slower on an M1: the embedder stays on mps."""
+    assert "memory" not in core.NATIVE_EXTRAS and core.DEVICE_SETTINGS["mps"]["embedder"]["device"] == "mps"
 
 
 def test_a_venv_python_that_links_to_its_base_python_is_still_named_inside_envs(checkout, tmp_path):

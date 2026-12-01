@@ -1,0 +1,6 @@
+# Her ears on Apple Silicon through MLX, Apple's own array framework (speech/sensevoice_mlx.py, speech_device "mlx").
+# scripts/setup_core.py installs it into envs/speech on macOS only, after speech/requirements.txt; Windows and Linux
+# keep PyTorch. Tested on an M1 (macOS 27) with mlx 0.32.5 and mlx-audio 0.6.9. The weights are speech/models/model.pt,
+# the same pinned file PyTorch loads: nothing more is downloaded.
+mlx==0.32.5; sys_platform == "darwin" and platform_machine == "arm64"
+mlx-audio==0.6.9; sys_platform == "darwin" and platform_machine == "arm64"

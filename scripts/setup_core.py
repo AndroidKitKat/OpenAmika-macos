@@ -88,11 +88,13 @@ TORCH_BUILDS = {"cu128": ("https://download.pytorch.org/whl/cu128", "+cu128"),
                 "pypi": (None, "")}
 # Where her ears, memory and eyes run (find_device: an NVIDIA GPU, else an Apple Silicon GPU through Metal, else the
 # CPU), and what settings.json says for it: speech_device, the embedder's device and dtype, the vision device. fp16
-# runs on Metal as it does on CUDA; the CPU computes in fp32. On Apple Silicon her eyes run on MLX, Apple's own array
-# framework ("mlx": a 4-bit build, about 4x faster than PyTorch on mps and half its memory on an M1).
+# runs on Metal as it does on CUDA; the CPU computes in fp32. On Apple Silicon her ears and eyes run on MLX, Apple's
+# own array framework ("mlx"; on an M1, against PyTorch on mps: speech the same text in about a third of the time,
+# vision a 4-bit build about 3x faster in half the memory). Her memory stays on mps: bge-m3 on MLX gave the same
+# vectors but was slower.
 DEVICE_SETTINGS = {
     "cuda": {"speech_device": "cuda:0", "embedder": {"device": "cuda", "dtype": "fp16"}, "vision": {"device": "cuda"}},
-    "mps": {"speech_device": "mps", "embedder": {"device": "mps", "dtype": "fp16"}, "vision": {"device": "mlx"}},
+    "mps": {"speech_device": "mlx", "embedder": {"device": "mps", "dtype": "fp16"}, "vision": {"device": "mlx"}},
     "cpu": {"speech_device": "cpu", "embedder": {"device": "cpu", "dtype": "fp32"}, "vision": {"device": "cpu"}},
 }
 VISION_MIN_MIB = 15000        # "auto" gives her eyes to cards of 16 GB and more: next to her ears, memory and voice
@@ -131,7 +133,8 @@ ENV_SPECS = {
 }
 # On Apple Silicon (device mps) an environment also gets its Apple-native runtime: (requirements, modules that must
 # import). Windows and Linux never install these.
-NATIVE_EXTRAS = {"vision": ("vision/requirements-mlx.txt", ["mlx_vlm"])}
+NATIVE_EXTRAS = {"speech": ("speech/requirements-mlx.txt", ["mlx_audio"]),
+                 "vision": ("vision/requirements-mlx.txt", ["mlx_vlm"])}
 ROW_NAMES = {"brain": "brain", "speech": "speech recognition", "memory": "memory (embedder)", "vision": "vision (her eyes)"}
 
 PROBE = r"""
@@ -913,8 +916,8 @@ def main(argv: Optional[list[str]] = None) -> int:
         if device == "cuda":
             row("OK ", "GPU", f"{gpu[0]}, {gpu[1] / 1024:.0f} GB: CUDA 12.8 builds")
         elif device == "mps":
-            row("OK ", "GPU", f"{gpu[0]}, {gpu[1] / 1024:.0f} GB unified memory: her ears, memory and eyes run on its "
-                              "GPU (Metal, mps)")
+            row("OK ", "GPU", f"{gpu[0]}, {gpu[1] / 1024:.0f} GB unified memory: her ears and eyes run on its GPU "
+                              "through MLX, her memory through PyTorch's Metal backend (mps)")
         elif args.cpu:
             row("-- ", "GPU", "the CPU (--cpu): speech recognition and memory run on the CPU, slower")
         elif IS_MAC:

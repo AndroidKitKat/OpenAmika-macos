@@ -67,8 +67,9 @@ def test_a_device_it_does_not_know_is_refused(process, asked):
     ("mlx", machine(cuda=True), False, "cuda"),               # a Mac's settings.json on a PC
     ("mlx", NO_GPU, False, "cpu"),
 ])
-def test_her_eyes_run_on_mlx_where_it_can(asked, torch, native, got):
-    assert VISION.resolve_device(asked, torch, native=native) == got
+@pytest.mark.parametrize("resolve", [SPEECH.resolve_device, VISION.resolve_device], ids=["speech", "vision"])
+def test_her_ears_and_eyes_run_on_mlx_where_it_can(resolve, asked, torch, native, got):
+    assert resolve(asked, torch, native=native) == got
 
 
 def test_only_models_with_an_mlx_build_run_on_mlx():
@@ -85,5 +86,6 @@ def test_speech_health_says_whether_it_runs_on_a_gpu():
     assert SPEECH.describe("mps", APPLE_SILICON) == {"device": "mps", "accelerated": True,
                                                      "gpu_name": "Apple GPU (Metal)", "cuda_available": False}
     assert SPEECH.describe("cuda:1", PC_WITH_NVIDIA)["gpu_name"] == "NVIDIA #1"
+    assert SPEECH.describe("mlx", APPLE_SILICON)["accelerated"] is True
     assert SPEECH.describe("cpu", PC_WITH_NVIDIA) == {"device": "cpu", "accelerated": False, "gpu_name": None,
                                                       "cuda_available": True}
