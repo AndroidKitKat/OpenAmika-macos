@@ -22,7 +22,8 @@ Then start OpenAmika (double-click `Start_OpenAmika.bat`, or `.\Start_OpenAmika.
 `<brain python> launch.py --check` shows the **TTS (voice)** row.
 
 **Linux is untested.** The script has a Linux path (NVIDIA GPU or `--cpu`) that has not been run yet. Apple Silicon
-runs on Apple's GPU: PyTorch on MPS, and the GPT stage on MLX; see [Platforms](#platforms).
+runs its heavy stages on Apple's GPU (the GPT stage and BERT on MLX, the waveform generator on Core ML) and the rest
+of PyTorch on the CPU; see [Platforms](#platforms).
 
 Needs Python 3.11 or 3.12 (3.11 is the tested one: the script takes the first 3.11 it finds, itself,
 `py -3.11` or `python3.11`, and falls back to 3.12; 3.10 and 3.13 cannot install the pinned packages; the brain
@@ -152,7 +153,9 @@ word, which loads the language splitter); `/ping` answers `503 loading` until th
 what the launcher waits for. The console logs one line per request with the audio length, synthesis time,
 real-time factor and the language mode used (`lang=en>auto` when an English run went through auto mode, see
 below); `/api/health` also lists the settings in use (`text_split`, `batch_size`, `ref_max_s`, `eos_floor`, ...)
-and counts the dropout guard's extra takes under `retries`. Ctrl-C stops the server within about a second, also
+and counts the dropout guard's extra takes under `retries`. `footprint_mb` is the process's memory (on macOS its
+physical footprint, the number Activity Monitor and `footprint -p` show, GPU memory included; on Linux its resident
+size), and `torch_device` where upstream's PyTorch modules run. Ctrl-C stops the server within about a second, also
 while a client is connected or a synthesis is running.
 
 ## Contract (any server that speaks this works)
@@ -353,6 +356,32 @@ arithmetic: ~39 ms per step at batch 3 on both MPS and the CPU, 20-25 ms with up
 greedy tokens, so they stay fp32). Over 30 seeds per line the two loops stop at the same token counts (Mann-Whitney
 p 0.33-0.98 per sentence).
 
+**Amika's voice on the same M1, measured on 2026-12-01** through the server (`tts_request_gateway`, turn mode, 24
+lines of 1-7.5 s of audio in English, Chinese and Japanese over 12 emotion tags, the old and the new server
+alternating twice; another worker was using the machine, load average 4-6):
+
+| | PyTorch on MPS (before) | PyTorch on the CPU, BERT on MLX (now) |
+|---|---|---|
+| footprint when `/ping` says ok | 7.3-7.5 GB | 4.0-4.5 GB |
+| footprint after 24 lines | 9.5-9.8 GB, still growing (~40 MB a line) | 4.8-5.6 GB, flat after the first use of each emotion |
+| warm line, round trip | 1.86-1.93 s median | 1.06-1.10 s median (0.62 of before, paired by line) |
+| the Core ML generator | aborted the process in 22 of 30 starts (see below) | 0 of 30 |
+
+Where the memory went before, and what changed (footprint by `footprint -p`, split by its categories): PyTorch's
+MPS backend keeps a compiled graph for every new input shape, in the process's heap, and almost every line brings
+new shapes, so the server grew without bound; on the CPU it does not. The models were held in fp32 (BERT alone
+1.24 GB) though their files store fp16: BERT now runs on MLX with its fp16 weights and fp32 arithmetic (the same
+features, about twice as fast), and only the 22 of its 24 layers that upstream reads. G2PW's ONNX session held two
+copies of its 606 MB model; its weights are now memory-mapped (424 MB instead of 1261 MB, bit-identical output).
+The speaker-verification embedding of the reference clip was computed again in every request (0.47 s on the CPU);
+it is kept with the clip. The torch copy of the waveform generator, which Core ML replaces, is let go (about 250 MB
+with weight norm's computed weights). What remains after warm-up (4.5 GB): MLX 0.87 GB (the GPT loop 0.30 GB in
+fp32, BERT 0.57 GB), PyTorch weights on the CPU 1.1 GB (SoVITS without its generator, HuBERT, the speaker model,
+and the GPT's own copy of its layers, which its fallback loop needs), G2PW 0.4 GB, Python objects 0.56 GB (mostly the
+text front-ends' dictionaries), and the rest of the heap (front-ends, Core ML, freed blocks macOS keeps for reuse).
+Tried and not kept: fp16 weights in the MLX GPT loop (same tokens, but each step twice as slow), BERT with fp16
+arithmetic (changed a greedy take in 1 of 12 lines).
+
 Each request logs its split (`ref + text + gpt + sovits` seconds); the GPT (text-to-semantic) stage
 dominates.
 
@@ -364,17 +393,22 @@ an RTX 5070 12 GB (the OpenSakura server, also with `--device cpu`); macOS 27 on
 yet).
 
 - **macOS on Apple Silicon**: PyPI's torch build (CPU and MPS; `--cpu` does not change it, the server's
-  `--device cpu` keeps it off the GPU), every pin from a cp311 macOS arm64 wheel, Homebrew's ffmpeg for Opus. The
-  server runs in fp32 on `mps`; nothing falls back to the CPU (every stage runs with `PYTORCH_ENABLE_MPS_FALLBACK=0`,
-  with the same takes). The GPT stage runs on MLX (`mlx_t2s.py`, `mlx==0.32.5`, installed on macOS arm64 only): a
+  `--device cpu` keeps it off the GPU), every pin from a cp311 macOS arm64 wheel, Homebrew's ffmpeg for Opus. On
+  the `mps` device the GPT stage runs on MLX (`mlx_t2s.py`, `mlx==0.32.5`, installed on macOS arm64 only): a
   port of upstream's batched GPT loop that gives the same tokens as upstream's under greedy decoding, and sampled
-  takes whose length and average spectrum fall within the spread of upstream's own takes. SoVITS's waveform
-  generator runs on Core ML on the GPU (`coreml_vocoder.py`, `coremltools==9.0`, macOS arm64 only;
-  `--sovits-runtime`), converted once per voice into `cache/coreml/`; the rest of SoVITS stays on PyTorch MPS. MLX was
+  takes whose length and average spectrum fall within the spread of upstream's own takes. The Chinese BERT runs on
+  MLX too (`mlx_bert.py`, same switch). SoVITS's waveform generator runs on Core ML on the GPU
+  (`coreml_vocoder.py`, `coremltools==9.0`, macOS arm64 only; `--sovits-runtime`), converted once per voice into
+  `cache/coreml/` with a fixed set of input lengths (a flexible length made MPSGraph abort the process at random on
+  macOS 27; any other length runs as two of the fixed ones, without padding). With both of those on the GPU, the rest
+  of upstream's PyTorch code (the text side, SoVITS without its generator, HuBERT, the speaker model) runs on the CPU
+  in fp32 (`torch_device` in `/api/health`); asking for `--gpt-runtime torch` or `--sovits-runtime torch` keeps it
+  on MPS. MLX was
   not used there: its 1-D convolutions were 6-42 % slower than PyTorch's MPS at every shape of the generator, and
   Core ML on the Neural Engine was as fast as on the GPU but less exact (34.5 dB against 48.8 dB). G2PW stays on
   onnxruntime's CPU provider: its Core ML provider was slower on an M1 (107-200 ms per call against 80 ms, plus
-  5-10 s to compile at start-up). It needs macOS 14 or newer (onnxruntime 1.31.0 has a single macOS wheel,
+  5-10 s to compile at start-up), with its weights memory-mapped from a copy written once into `cache/`. It needs
+  macOS 14 or newer (onnxruntime 1.31.0 has a single macOS wheel,
   `macosx_14_0_arm64`) and a native arm64 Python: an x86_64 Python under Rosetta gets x86_64 wheels, which do not
   exist for these packages, and the script says so. Intel Macs have no torch 2.9 wheels.
 
