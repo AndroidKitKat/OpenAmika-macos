@@ -4,6 +4,7 @@ import contextlib
 import http.server
 import importlib.util
 import json
+import os
 import shutil
 import socket
 import subprocess
@@ -44,6 +45,7 @@ def fresh(tmp_path, monkeypatch):
     monkeypatch.delenv("HERMES_HOME", raising=False)                    # never this machine's own Hermes home
     monkeypatch.delenv("API_SERVER_KEY", raising=False)
     monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "LocalAppData"))
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))                 # nor its ~/.hermes (macOS)
     return tmp_path
 
 
@@ -91,8 +93,9 @@ def test_nothing_installed_is_named_with_its_fix_and_never_crashes(fresh):
     emb, vis = cfg["embedder"], {**cfg["vision"], "enabled": True}
     report = launch.preflight(cfg, emb, vis, None, None, services, agents, [], deep=True, held_iot=held)
     got = checks(report)
-    assert got["brain python"][0] == "err" and "setup_windows.ps1" in got["brain python"][1]
-    assert got["TTS (voice)"] == ("err", "her voice server is not installed — run python " + str(Path("scripts/setup_tts.py")))
+    setup, python = ("setup_windows.ps1", "python") if os.name == "nt" else ("setup_macos.sh", "python3")
+    assert got["brain python"][0] == "err" and setup in got["brain python"][1]
+    assert got["TTS (voice)"] == ("err", f"her voice server is not installed — run {python} " + str(Path("scripts/setup_tts.py")))
     assert got["her voice"][0] == "err" and "type yes to accept her license" in got["her voice"][1]
     assert got["Live2D model"][0] == "err" and "setup_tts.py" in got["Live2D model"][1]
     assert "embedder check" not in got and "vision check" not in got     # their python rows already say it

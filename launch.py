@@ -98,17 +98,7 @@ _print_lock = threading.Lock()
 
 
 def enable_vt():
-    if os.name != 'nt':
-        return
-    try:
-        import ctypes
-        kernel = ctypes.windll.kernel32
-        handle = kernel.GetStdHandle(-11)
-        mode = ctypes.c_uint()
-        if kernel.GetConsoleMode(handle, ctypes.byref(mode)):
-            kernel.SetConsoleMode(handle, mode.value | 0x0004)
-    except Exception:
-        pass
+    HOST.enable_vt()
 
 
 def log(text):
@@ -191,14 +181,7 @@ def parse_excluded_ranges(text):
 def excluded_port_ranges():
     """The TCP port ranges Windows keeps for itself right now ([] elsewhere, or when netsh cannot be asked). They
     are chosen again at every boot, so a port can be fine one day and reserved the next."""
-    if os.name != 'nt':
-        return []
-    try:
-        out = subprocess.run(['netsh', 'interface', 'ipv4', 'show', 'excludedportrange', 'protocol=tcp'],
-                             capture_output=True, text=True, errors='replace', timeout=20, creationflags=NO_WINDOW).stdout
-    except (OSError, subprocess.SubprocessError):
-        return []
-    return parse_excluded_ranges(out)
+    return HOST.excluded_port_ranges()
 
 
 def range_of(port, ranges):
@@ -331,7 +314,7 @@ def http_json(url, timeout=2):
 
 
 def resolve(path):
-    path = Path(str(path))
+    path = Path(HOST.native_path(str(path)))
     return path if path.is_absolute() else ROOT / path
 
 
@@ -349,40 +332,311 @@ def read_env(path):
     return values
 
 
-# ── processes on this machine (Windows: one PowerShell call; elsewhere nothing to clean) ──
+# ── this machine: everything that differs between Windows and macOS lives in HOST ──────────
+class WindowsHost:
+    """Windows: hidden consoles, one PowerShell call per listing, the ports netsh says Windows reserved, taskkill."""
+    setup_core = r'powershell -ExecutionPolicy Bypass -File scripts\setup_windows.ps1'
+    stop_script = 'Stop_OpenAmika.bat'
+    python = 'python'             # how the person types a Python that is on the PATH
+    mqtt_setup = 'IoT\\Setup_IoT_admin.bat'
+
+    def native_path(self, text):
+        """A path from settings.json as this platform reads it: on Windows, as written."""
+        return text
+
+    def expand_vars(self, text):
+        return os.path.expandvars(text)
+
+    def hermes_homes(self):
+        """Hermes's own default home: %LOCALAPPDATA%\\hermes."""
+        return [str(Path(os.environ['LOCALAPPDATA']) / 'hermes')] if os.environ.get('LOCALAPPDATA') else []
+
+    def popen_options(self):
+        """How the launcher starts a process: without a console window of its own."""
+        return {'creationflags': NO_WINDOW}
+
+    def enable_vt(self):
+        try:
+            import ctypes
+            kernel = ctypes.windll.kernel32
+            handle = kernel.GetStdHandle(-11)
+            mode = ctypes.c_uint()
+            if kernel.GetConsoleMode(handle, ctypes.byref(mode)):
+                kernel.SetConsoleMode(handle, mode.value | 0x0004)
+        except Exception:
+            pass
+
+    def excluded_port_ranges(self):
+        try:
+            out = subprocess.run(['netsh', 'interface', 'ipv4', 'show', 'excludedportrange', 'protocol=tcp'],
+                                 capture_output=True, text=True, errors='replace', timeout=20, creationflags=NO_WINDOW).stdout
+        except (OSError, subprocess.SubprocessError):
+            return []
+        return parse_excluded_ranges(out)
+
+    def processes(self):
+        script = ('Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,Name,ExecutablePath,CommandLine '
+                  '| ConvertTo-Json -Compress')
+        try:
+            out = subprocess.run(['powershell', '-NoProfile', '-Command', script], capture_output=True, text=True,
+                                 timeout=40, creationflags=NO_WINDOW).stdout
+            data = json.loads(out or '[]')
+        except Exception as error:
+            log(f'could not list processes ({type(error).__name__}): a previous instance may still be running unseen')
+            return []
+        if isinstance(data, dict):
+            data = [data]
+        return [{'pid': int(d.get('ProcessId') or 0), 'ppid': int(d.get('ParentProcessId') or 0),
+                 'name': str(d.get('Name') or ''), 'exe': str(d.get('ExecutablePath') or ''),
+                 'cmd': str(d.get('CommandLine') or '')} for d in data if isinstance(d, dict)]
+
+    def listeners(self):
+        script = 'Get-NetTCPConnection -State Listen | Select-Object LocalPort,OwningProcess | ConvertTo-Json -Compress'
+        try:
+            out = subprocess.run(['powershell', '-NoProfile', '-Command', script], capture_output=True, text=True,
+                                 timeout=30, creationflags=NO_WINDOW).stdout
+            data = json.loads(out or '[]')
+        except Exception:
+            return {}
+        if isinstance(data, dict):
+            data = [data]
+        return {int(d['LocalPort']): int(d['OwningProcess']) for d in data if isinstance(d, dict) and d.get('LocalPort')}
+
+    def on_close(self, stop):
+        """Window close, log-off or shutdown: the console control handler gets a few seconds to run stop()."""
+        try:
+            import ctypes
+            from ctypes import wintypes
+            prototype = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.DWORD)
+
+            def handler(event):
+                if event in (2, 5, 6):          # CTRL_CLOSE_EVENT, CTRL_LOGOFF_EVENT, CTRL_SHUTDOWN_EVENT
+                    stop()
+                    return True
+                return False
+            _CLOSE['handler'] = prototype(handler)       # kept referenced: Windows calls it later
+            ctypes.windll.kernel32.SetConsoleCtrlHandler(_CLOSE['handler'], True)
+        except Exception as error:
+            log(f'close handler not installed ({type(error).__name__}): closing the window leaves services running')
+
+    def kill_tree(self, pid):
+        subprocess.run(['taskkill', '/PID', str(pid), '/T', '/F'], capture_output=True, creationflags=NO_WINDOW)
+
+    def serial_dongle(self):
+        script = ("$p = Get-CimInstance Win32_SerialPort -EA SilentlyContinue | Where-Object { $_.PNPDeviceID -like 'USB\\VID_10C4&PID_EA60*' } | Select-Object -First 1;"
+                  "if ($p) { 'PORT ' + $p.DeviceID } else { $d = Get-PnpDevice -PresentOnly -EA SilentlyContinue | Where-Object { $_.InstanceId -like 'USB\\VID_10C4&PID_EA60*' } | Select-Object -First 1;"
+                  "if ($d) { 'NODRIVER ' + $d.Status } else { 'NONE' } }")
+        try:
+            out = subprocess.run(['powershell', '-NoProfile', '-Command', script], capture_output=True, text=True,
+                                 timeout=30, creationflags=NO_WINDOW).stdout.strip()
+        except Exception:
+            return '', 'could not query devices'
+        if out.startswith('PORT '):
+            return out[5:].strip(), ''
+        if out.startswith('NODRIVER'):
+            return '', 'plugged in, no COM port — CP210x driver missing (run IoT\\Setup_IoT_admin.bat)'
+        return '', 'no Zigbee dongle (CP210x) found on this PC'
+
+
+# a venv's interpreter and console scripts: Scripts\<name>.exe on Windows, bin/<name> on macOS
+VENV_EXE = re.compile(r'(^|/)Scripts/([^/]+?)(?:\.exe)?$', re.I)
+
+
+class PosixHost:
+    """macOS (Linux on a best-effort basis): ps and lsof for the listings, each process in a session of its own so that
+    Ctrl+C in the terminal reaches only the launcher, which then stops the rest in order, as on Windows."""
+    setup_core = 'bash scripts/setup_macos.sh'
+    stop_script = 'Stop_OpenAmika.command'
+    python = 'python3'
+    mqtt_setup = 'brew install mosquitto'
+    TERM_GRACE_S = 3.0             # SIGTERM first; what still runs after this gets SIGKILL (taskkill /F on Windows)
+
+    def native_path(self, text):
+        """A path written the Windows way (the shipped settings.example.json, a settings.json brought over from a PC):
+        backslashes are separators, and a venv's Scripts\\python.exe is its bin/python. A drive path stays as it is."""
+        if re.match(r'^[A-Za-z]:[\\/]', text) or text.startswith('\\\\'):
+            return text
+        text = text.replace('\\', '/')
+        match = VENV_EXE.search(text)
+        if match:
+            stem = match.group(2)
+            text = text[:match.start()] + match.group(1) + 'bin/' + ('python' if stem.lower() in ('python', 'pythonw') else stem)
+        return text
+
+    def expand_vars(self, text):
+        """$NAME and ${NAME}, and the %NAME% that config/tools.json is written with on Windows. An unset %LOCALAPPDATA%
+        is this Mac's per-user application folder."""
+        def windows_style(match):
+            name = match.group(1)
+            if name in os.environ:
+                return os.environ[name]
+            return self.local_app_data() if name.upper() == 'LOCALAPPDATA' else match.group(0)
+        return os.path.expandvars(re.sub(r'%([A-Za-z_][A-Za-z0-9_]*)%', windows_style, text))
+
+    def local_app_data(self):
+        if os.environ.get('LOCALAPPDATA'):
+            return os.environ['LOCALAPPDATA']
+        if sys.platform == 'darwin':
+            return str(Path.home() / 'Library' / 'Application Support')
+        return os.environ.get('XDG_DATA_HOME') or str(Path.home() / '.local' / 'share')
+
+    def hermes_homes(self):
+        """%LOCALAPPDATA%/hermes when that is set, then Hermes's own default home here: ~/.hermes."""
+        homes = [str(Path(os.environ['LOCALAPPDATA']) / 'hermes')] if os.environ.get('LOCALAPPDATA') else []
+        return homes + [str(Path.home() / '.hermes')]
+
+    def popen_options(self):
+        return {'start_new_session': True}
+
+    def enable_vt(self):
+        pass                       # every macOS terminal speaks ANSI already
+
+    def excluded_port_ranges(self):
+        return []                  # no reserved ranges: a port is free or held
+
+    def _run(self, args, timeout=20):
+        try:
+            return subprocess.run(args, capture_output=True, text=True, errors='replace', timeout=timeout).stdout
+        except (OSError, subprocess.SubprocessError):
+            return ''
+
+    _libproc = None
+
+    def _exe(self, pid):
+        """The executable a process runs, resolved (as Windows's ExecutablePath), or ''."""
+        if sys.platform == 'darwin':
+            try:
+                import ctypes
+                if PosixHost._libproc is None:
+                    PosixHost._libproc = ctypes.CDLL('/usr/lib/libproc.dylib')
+                buf = ctypes.create_string_buffer(4096)
+                if PosixHost._libproc.proc_pidpath(int(pid), buf, ctypes.sizeof(buf)) > 0:
+                    return buf.value.decode('utf-8', 'replace')
+            except (OSError, AttributeError):
+                pass
+            return ''
+        try:
+            return os.readlink(f'/proc/{int(pid)}/exe')
+        except OSError:
+            return ''
+
+    def _cwd(self, pid):
+        """A process's working folder (lsof), or ''."""
+        for line in self._run(['lsof', '-a', '-p', str(pid), '-d', 'cwd', '-Fn'], timeout=10).splitlines():
+            if line.startswith('n'):
+                return line[1:]
+        return ''
+
+    def processes(self):
+        out = self._run(['ps', '-A', '-ww', '-o', 'pid=,ppid=,args='], timeout=40)
+        if not out:
+            log('could not list processes (ps): a previous instance may still be running unseen')
+        procs = []
+        for line in out.splitlines():
+            parts = line.split(None, 2)
+            if len(parts) < 3 or not parts[0].isdigit() or not parts[1].isdigit():
+                continue
+            pid, cmd = int(parts[0]), parts[2]
+            exe = self._exe(pid)
+            proc = {'pid': pid, 'ppid': int(parts[1]), 'name': os.path.basename(exe or cmd.split()[0]), 'exe': exe,
+                    'cmd': cmd}
+            if 'launch.py' in cmd and proc['name'].lower().startswith('python'):
+                proc['cwd'] = self._cwd(pid)       # a relative "launch.py" is this folder's only when run from it
+            procs.append(proc)
+        return procs
+
+    def listeners(self):
+        held, pid = {}, 0
+        for line in self._run(['lsof', '-nP', '-iTCP', '-sTCP:LISTEN', '-Fpn'], timeout=30).splitlines():
+            if line.startswith('p') and line[1:].isdigit():
+                pid = int(line[1:])
+            elif line.startswith('n') and pid:
+                port = line.rsplit(':', 1)[-1]
+                if port.isdigit():
+                    held.setdefault(int(port), pid)
+        return held
+
+    def on_close(self, stop):
+        """The terminal window closes (SIGHUP) or Stop_OpenAmika.sh asks (SIGTERM): run stop(), then exit."""
+        import signal
+
+        def handler(signum, _frame):
+            stop()
+            os._exit(128 + signum)
+        try:
+            for sig in (signal.SIGHUP, signal.SIGTERM):
+                signal.signal(sig, handler)
+        except (ValueError, OSError) as error:
+            log(f'close handler not installed ({type(error).__name__}): closing the window leaves services running')
+
+    def kill_tree(self, pid):
+        """SIGTERM to the process and everything below it, SIGKILL to what still runs TERM_GRACE_S later."""
+        import signal
+        children = {}
+        for line in self._run(['ps', '-A', '-o', 'pid=,ppid=']).splitlines():
+            parts = line.split()
+            if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+                children.setdefault(int(parts[1]), []).append(int(parts[0]))
+        tree, todo = [], [int(pid)]
+        while todo:
+            current = todo.pop()
+            if current not in tree and current > 1:
+                tree.append(current)
+                todo.extend(children.get(current, ()))
+
+        def alive(p):
+            try:
+                if os.waitpid(p, os.WNOHANG)[0] == p:      # a child of this launcher that has exited
+                    return False
+            except ChildProcessError:
+                pass
+            try:
+                os.kill(p, 0)
+                return True
+            except OSError:
+                return False
+
+        for p in tree:
+            try:
+                os.kill(p, signal.SIGTERM)
+            except OSError:
+                pass
+        deadline = time.monotonic() + self.TERM_GRACE_S
+        while time.monotonic() < deadline and any(alive(p) for p in tree):
+            time.sleep(0.1)
+        for p in tree:
+            if alive(p):
+                try:
+                    os.kill(p, signal.SIGKILL)
+                except OSError:
+                    pass
+
+    def serial_dongle(self):
+        """The Zigbee dongle (Silicon Labs CP210x, USB 10C4:EA60) by its USB ids, through pyserial."""
+        try:
+            from serial.tools import list_ports
+        except ImportError:
+            return '', 'pyserial is not installed in the brain python, so the Zigbee dongle cannot be looked for'
+        try:
+            ports = [p.device for p in list_ports.comports() if p.vid == 0x10C4 and p.pid == 0xEA60]
+        except Exception:
+            return '', 'could not query devices'
+        if ports:
+            return sorted(ports, key=lambda d: '/cu.' not in d)[0], ''
+        return '', f'no Zigbee dongle (CP210x) found on this {"Mac" if sys.platform == "darwin" else "computer"}'
+
+
+HOST = WindowsHost() if os.name == 'nt' else PosixHost()
+
+
 def list_processes():
-    if os.name != 'nt':
-        return []
-    script = ('Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,Name,ExecutablePath,CommandLine '
-              '| ConvertTo-Json -Compress')
-    try:
-        out = subprocess.run(['powershell', '-NoProfile', '-Command', script], capture_output=True, text=True,
-                             timeout=40, creationflags=NO_WINDOW).stdout
-        data = json.loads(out or '[]')
-    except Exception as error:
-        log(f'could not list processes ({type(error).__name__}): a previous instance may still be running unseen')
-        return []
-    if isinstance(data, dict):
-        data = [data]
-    return [{'pid': int(d.get('ProcessId') or 0), 'ppid': int(d.get('ParentProcessId') or 0),
-             'name': str(d.get('Name') or ''), 'exe': str(d.get('ExecutablePath') or ''),
-             'cmd': str(d.get('CommandLine') or '')} for d in data if isinstance(d, dict)]
+    """[{pid, ppid, name, exe, cmd}] for every process on this machine ([] when they cannot be listed)."""
+    return HOST.processes()
 
 
 def listeners():
-    """port -> pid for every listening TCP port (Windows), else {}."""
-    if os.name != 'nt':
-        return {}
-    script = 'Get-NetTCPConnection -State Listen | Select-Object LocalPort,OwningProcess | ConvertTo-Json -Compress'
-    try:
-        out = subprocess.run(['powershell', '-NoProfile', '-Command', script], capture_output=True, text=True,
-                             timeout=30, creationflags=NO_WINDOW).stdout
-        data = json.loads(out or '[]')
-    except Exception:
-        return {}
-    if isinstance(data, dict):
-        data = [data]
-    return {int(d['LocalPort']): int(d['OwningProcess']) for d in data if isinstance(d, dict) and d.get('LocalPort')}
+    """port -> pid for every listening TCP port ({} when they cannot be listed)."""
+    return HOST.listeners()
 
 
 _CLOSE = {'services': [], 'handler': None}
@@ -408,66 +662,37 @@ def stop_started_fast():
 def install_close_handler():
     """Window close, log-off or shutdown: stop what was started here instead of leaving hidden services
     running where the next launcher cannot see them. Ctrl+C keeps its normal path."""
-    if os.name != 'nt':
-        return
-    try:
-        import ctypes
-        from ctypes import wintypes
-        prototype = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.DWORD)
-
-        def handler(event):
-            if event in (2, 5, 6):          # CTRL_CLOSE_EVENT, CTRL_LOGOFF_EVENT, CTRL_SHUTDOWN_EVENT
-                stop_started_fast()
-                return True
-            return False
-        _CLOSE['handler'] = prototype(handler)       # kept referenced: Windows calls it later
-        ctypes.windll.kernel32.SetConsoleCtrlHandler(_CLOSE['handler'], True)
-    except Exception as error:
-        log(f'close handler not installed ({type(error).__name__}): closing the window leaves services running')
+    HOST.on_close(stop_started_fast)
 
 
 def kill_tree(pid):
-    if os.name == 'nt':
-        subprocess.run(['taskkill', '/PID', str(pid), '/T', '/F'], capture_output=True, creationflags=NO_WINDOW)
-    else:
-        try:
-            os.kill(pid, 15)
-        except OSError:
-            pass
+    HOST.kill_tree(pid)
 
 
 def serial_dongle():
-    """The Zigbee dongle's COM port on Windows (Silicon Labs CP210x — the SONOFF Dongle Plus MG24), or
-    ('', reason) when there is none / no driver yet."""
-    if os.name != 'nt':
-        return '', 'not on Windows'
-    script = ("$p = Get-CimInstance Win32_SerialPort -EA SilentlyContinue | Where-Object { $_.PNPDeviceID -like 'USB\\VID_10C4&PID_EA60*' } | Select-Object -First 1;"
-              "if ($p) { 'PORT ' + $p.DeviceID } else { $d = Get-PnpDevice -PresentOnly -EA SilentlyContinue | Where-Object { $_.InstanceId -like 'USB\\VID_10C4&PID_EA60*' } | Select-Object -First 1;"
-              "if ($d) { 'NODRIVER ' + $d.Status } else { 'NONE' } }")
-    try:
-        out = subprocess.run(['powershell', '-NoProfile', '-Command', script], capture_output=True, text=True,
-                             timeout=30, creationflags=NO_WINDOW).stdout.strip()
-    except Exception:
-        return '', 'could not query devices'
-    if out.startswith('PORT '):
-        return out[5:].strip(), ''
-    if out.startswith('NODRIVER'):
-        return '', 'plugged in, no COM port — CP210x driver missing (run IoT\\Setup_IoT_admin.bat)'
-    return '', 'no Zigbee dongle (CP210x) found on this PC'
+    """The Zigbee dongle's serial port (Silicon Labs CP210x — the SONOFF Dongle Plus MG24), or ('', reason) when there
+    is none / no driver yet."""
+    return HOST.serial_dongle()
 
 
 # ── grace: stop an earlier instance of this folder ───────────────────────────────────────
-def launcher_target(command):
+def launcher_target(command, cwd=None):
     """The launch.py a command line runs, as a normalised absolute path, or '' when it is relative or
-    cannot be read (then it may be this install's own launcher, started as a relative "launch.py")."""
+    cannot be read (then it may be this install's own launcher, started as a relative "launch.py"). macOS also
+    gives the process's working folder: a relative one is taken from there, and is '?' (nobody's) when that
+    folder could not be read (cwd '')."""
     try:
         tokens = shlex.split(command or '', posix=False)
     except ValueError:
         return ''
     for token in tokens:
         token = token.strip('"\'')
-        if token.lower().endswith('launch.py') and os.path.isabs(token):
+        if not token.lower().endswith('launch.py'):
+            continue
+        if os.path.isabs(token):
             return os.path.normcase(os.path.abspath(token))
+        if cwd is not None:
+            return os.path.normcase(os.path.abspath(os.path.join(cwd, token))) if cwd else '?'
     return ''
 
 
@@ -752,7 +977,8 @@ def grace_cleanup(procs):
         command = p['cmd'].lower()
         if any(str(ROOT / script).lower() in command for script in CORE_SCRIPTS):
             victims.setdefault(p['pid'], 'core')
-        elif 'launch.py' in command and p['exe'].lower() == my_exe and launcher_target(p['cmd']) in ('', own_launcher):
+        elif 'launch.py' in command and p['exe'].lower() == my_exe and \
+                launcher_target(p['cmd'], p.get('cwd')) in ('', own_launcher):
             # another launcher run from this install's own brain python (started with a relative "launch.py");
             # a launcher of a different checkout that happens to use the same Python is left alone
             victims.setdefault(p['pid'], 'launcher')
@@ -766,6 +992,28 @@ def grace_cleanup(procs):
     except OSError:
         pass
     return victims
+
+
+def stop_instance(cfg, out=print):
+    """python launch.py --stop (Stop_OpenAmika.sh): stop this folder's OpenAmika by the grace rules — the launcher and
+    the services logs/instance.json records (pid AND executable), the core scripts by path, a launcher run from this
+    folder — then say which of her ports something else still holds. Nothing outside this folder is touched."""
+    procs = list_processes()
+    names = {p['pid']: p['name'] for p in procs}
+    victims = grace_cleanup(procs)
+    for pid, name in victims.items():
+        out(f'Stopping PID {pid}: {name}')
+    out(f'{APP} stop complete. Processes stopped: {len(victims)}')
+    ports = [messengers_port(cfg), int(cfg.get('brain_port') or 5202), int(cfg.get('chat_port') or 53000)]
+    for block in (cfg.get('embedder'), cfg.get('vision')):
+        if isinstance(block, dict) and block.get('port') and block.get('enabled', True) is not False:
+            ports.append(int(block['port']))
+    held = listeners()
+    for port in ports:
+        pid = held.get(port)
+        if pid and pid not in victims:
+            out(f'Port {port} is held by pid {pid} ({names.get(pid, "?")}), which is not this folder\'s OpenAmika: left alone.')
+    return 0
 
 
 # ── what to run ──────────────────────────────────────────────────────────────────────────
@@ -816,9 +1064,8 @@ class Service:
         handle.write(f"\n--- {datetime.now():%Y-%m-%d %H:%M:%S} {APP} starting {self.name}: {' '.join(self.cmd)}\n".encode('utf-8'))
         handle.flush()
         env = {**os.environ, 'PYTHONIOENCODING': 'utf-8', 'PYTHONUNBUFFERED': '1', **self.env}
-        kwargs = dict(cwd=self.cwd, env=env, stdin=subprocess.DEVNULL, stdout=handle, stderr=subprocess.STDOUT)
-        if os.name == 'nt':
-            kwargs['creationflags'] = NO_WINDOW
+        kwargs = dict(cwd=self.cwd, env=env, stdin=subprocess.DEVNULL, stdout=handle, stderr=subprocess.STDOUT,
+                      **HOST.popen_options())
         try:
             self.proc = subprocess.Popen(self.cmd, **kwargs)
         except OSError as error:
@@ -1119,10 +1366,11 @@ def is_absolute(path):
 
 
 def launch_path(value, command=False):
-    """An autostart path as it is run: %VARIABLES% expanded (%LOCALAPPDATA%\\hermes\\bin\\hermes.exe), and a relative
-    path taken from this OpenAmika folder. A bare command name (`hermes`) is left to the PATH. The brain does the same
-    (f_tools.launch_path), so the launcher and the brain start the same program."""
-    text = os.path.expandvars(str(value).strip())
+    """An autostart path as it is run: %VARIABLES% expanded (%LOCALAPPDATA%\\hermes\\bin\\hermes.exe; on macOS $HOME
+    too, and an unset %LOCALAPPDATA% is ~/Library/Application Support), and a relative path taken from this OpenAmika
+    folder. A bare command name (`hermes`) is left to the PATH. The brain does the same (f_tools.launch_path), so the
+    launcher and the brain start the same program."""
+    text = HOST.expand_vars(str(value).strip())
     if command and not ('/' in text or '\\' in text):
         return text
     return text if is_absolute(text) else str(ROOT / text)
@@ -1144,7 +1392,7 @@ def agent_services(tools):
         env_key, path = AGENT_HEALTH.get(agent_bridge(name, scfg), (None, None))
         base = ((scfg.get('env') or {}).get(env_key) or '').rstrip('/') if env_key else ''
         health = base + path if base and path else None
-        cmd = [launch_path(auto['command'], command=True), *(os.path.expandvars(a) for a in auto['args'])]
+        cmd = [launch_path(auto['command'], command=True), *(HOST.expand_vars(a) for a in auto['args'])]
         out.append(Service(name, cmd, cwd=launch_path(auto['cwd']) if auto['cwd'] else ROOT,
                            env=auto['env'], health=health, timeout=90, kind='agent',
                            log=LOGS / f'agent-{name}.log', url=base or None))
@@ -1152,7 +1400,7 @@ def agent_services(tools):
 
 
 # ── her voice server, her voice and her Live2D model: file checks only (nothing heavy is imported) ───────────
-SETUP_CORE = r'powershell -ExecutionPolicy Bypass -File scripts\setup_windows.ps1'
+SETUP_CORE = HOST.setup_core
 # Windows' "The filename or extension is too long" (error 206; localized, also inside a DLL load failure): a folder path
 # too long for what lies deep in the environments. Only a shorter folder fixes it (scripts/setup_tts.py too_long_hint).
 TOO_LONG = re.compile(r'(?i)filename or extension is too long|winerror 206|ファイル名または拡張子が長すぎます|文件名或扩展名太长')
@@ -1173,7 +1421,7 @@ def shown(path):
 def setup_tts_command(cfg):
     """The command that installs her voice and her Live2D model (scripts/setup_tts.py), as the person types it."""
     brain = cfg.get('brain_python')
-    return f"{shown(brain) if brain and Path(brain).is_file() else 'python'} {os.path.join('scripts', 'setup_tts.py')}"
+    return f"{shown(brain) if brain and Path(brain).is_file() else HOST.python} {os.path.join('scripts', 'setup_tts.py')}"
 
 
 def voice_folder(folder):
@@ -1267,8 +1515,8 @@ def hermes_key_usable(key):
 
 def hermes_home(scfg, agent):
     """The Hermes home whose .env holds API_SERVER_KEY: HERMES_HOME in the autostart env, the autostart cwd, the folder
-    above the autostart's bin\\hermes.exe, this console's HERMES_HOME, then Hermes's default %LOCALAPPDATA%\\hermes;
-    the first that has a .env. None when none has (Hermes elsewhere, or not installed yet)."""
+    above the autostart's bin\\hermes.exe, this console's HERMES_HOME, then Hermes's default (%LOCALAPPDATA%\\hermes;
+    on macOS ~/.hermes); the first that has a .env. None when none has (Hermes elsewhere, or not installed yet)."""
     auto = autostart_spec((scfg or {}).get('autostart')) or {}
     candidates = []
     if (auto.get('env') or {}).get('HERMES_HOME'):
@@ -1279,8 +1527,7 @@ def hermes_home(scfg, agent):
         candidates.append(str(Path(agent.cmd[0]).parent.parent))
     if os.environ.get('HERMES_HOME'):
         candidates.append(os.environ['HERMES_HOME'])
-    if os.environ.get('LOCALAPPDATA'):
-        candidates.append(str(Path(os.environ['LOCALAPPDATA']) / 'hermes'))
+    candidates += HOST.hermes_homes()
     return next((Path(c) for c in candidates if (Path(c) / '.env').is_file()), None)
 
 
@@ -1526,7 +1773,7 @@ def preflight(cfg, emb, vis, tools, tools_error, services, agents, procs, deep=F
         if svc.is_up():
             report.add('ok', f'service {svc.name}', 'already running')
         elif not exe_ok:
-            hint = ' — run IoT\\Setup_IoT_admin.bat' if svc.name == 'mqtt' else ''
+            hint = f' — run {HOST.mqtt_setup}' if svc.name == 'mqtt' else ''
             report.add('err', f'service {svc.name}', f'command missing: {svc.cmd[0]}{hint}')
         elif not Path(svc.cwd).is_dir():
             report.add('err', f'service {svc.name}', f'folder missing: {svc.cwd}')
@@ -1568,7 +1815,7 @@ def preflight(cfg, emb, vis, tools, tools_error, services, agents, procs, deep=F
                 elif mqtt:
                     report.add('warn', 'smart home broker', f'MQTT port {port} closed — will be started')
                 else:
-                    report.add('err', 'smart home broker', f'MQTT port {port} closed and no services.mqtt — add mosquitto (IoT\\Setup_IoT_admin.bat)')
+                    report.add('err', 'smart home broker', f'MQTT port {port} closed and no services.mqtt — add mosquitto ({HOST.mqtt_setup})')
                 com, why = serial_dongle()
                 report.add('ok' if com else 'err', 'Zigbee dongle', com if com else why)
             else:
@@ -1689,7 +1936,8 @@ class Dashboard(threading.Thread):
                 marker, _level, desc = iot_light(iot, self.frame)
                 rows.append((f"  {marker} {pad('smart home', 16)} {fit(desc, width - 23)}", f'  * smart home {desc}'))
         rows.append(('', ''))
-        rows.append((f" {DIM}Ctrl+C stops everything started here · full output: logs\\<name>.log · spinning = launching or working{RESET}", ''))
+        rows.append((f" {DIM}Ctrl+C stops everything started here · full output: {os.path.join('logs', '<name>.log')} · "
+                     f"spinning = launching or working{RESET}", ''))
         return rows
 
     def draw(self):
@@ -1796,7 +2044,7 @@ START_FAILURES = (
      'the environment is broken: no time-zone database (tzdata) — run the setup again ({setup})'),
     (re.compile(r'Errno 10048|Errno 10013|Errno 98\b|address already in use|only one usage of each socket address'
                 r'|error while attempting to bind', re.I),
-     'the port is taken: another program (or an earlier OpenAmika) holds it — run Stop_OpenAmika.bat, or change '
+     f'the port is taken: another program (or an earlier OpenAmika) holds it — run {HOST.stop_script}, or change '
      'the port in settings.json'),
     (re.compile(r'requires more system memory|CUDA out of memory|OutOfMemoryError|out of memory|cudaMalloc'
                 r'|not enough memory', re.I),
@@ -1909,7 +2157,7 @@ def wipe_memory(cfg, force=False, out=print):
         return 1
     if port_open(brain_port):
         out(f'Something holds the brain port {brain_port} but does not answer like her brain: stop OpenAmika '
-            '(Stop_OpenAmika.bat), then run this again.')
+            f'({HOST.stop_script}), then run this again.')
         return 1
     if str(ROOT / 'brain') not in sys.path:
         sys.path.insert(0, str(ROOT / 'brain'))
@@ -2143,6 +2391,8 @@ def main():
     parser.add_argument('--diagnose', action='store_true',
                         help='write one zip in logs/ for a help request (pre-flight, log tails, settings without keys, '
                              'versions, disk, GPU) and print its path')
+    parser.add_argument('--stop', action='store_true',
+                        help="stop this folder's running OpenAmika (what Stop_OpenAmika.sh runs) and start nothing")
     args = parser.parse_args()
     enable_vt()
     try:
@@ -2150,6 +2400,12 @@ def main():
     except Exception:
         pass
     settings_path = ROOT / 'settings.json'
+    if args.stop:
+        try:
+            cfg = json.loads(settings_path.read_text(encoding='utf-8-sig'))
+        except (OSError, ValueError):
+            cfg = {}
+        sys.exit(stop_instance(cfg if isinstance(cfg, dict) else {}))
     if not settings_path.is_file():
         if args.diagnose:          # the most common first-day problem is exactly this: the zip still helps
             print(f'Diagnose zip: {diagnose(None)}')
@@ -2388,7 +2644,7 @@ def keep_window_open(code, failed):
     if not code or not (failed or from_bat):
         return
     print(f'{APP} stopped with exit code {code}. The launcher log: {LOGS / "launcher.log"} '
-          f'(each part of her writes its own logs\\<name>.log next to it)', file=sys.stderr, flush=True)
+          f"(each part of her writes its own {os.path.join('logs', '<name>.log')} next to it)", file=sys.stderr, flush=True)
     if from_bat and sys.stdin is not None and sys.stdin.isatty():
         try:
             input('Press Enter to close this window.')
