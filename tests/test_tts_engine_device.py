@@ -57,20 +57,23 @@ def test_the_device_option_is_checked_when_the_server_starts(capsys):
     assert "--device must be auto, cuda, cuda:N, mps or cpu" in capsys.readouterr().err
 
 
-def test_the_gpt_loop_runs_on_mlx_only_on_apple_gpus_unless_asked():
-    assert engine.gpt_runtime("auto", "mps") == "mlx"
+@pytest.mark.parametrize("option,native", [("gpt_runtime", "mlx"), ("sovits_runtime", "coreml")])
+def test_apple_native_runtimes_run_only_on_apple_gpus_unless_asked(option, native):
+    assert engine.runtime_for("auto", "mps", native) == native
     for dev in ("cuda", "cuda:1", "cpu"):
-        assert engine.gpt_runtime("auto", dev) == "torch"            # Windows and Linux keep upstream's loop
-    assert engine.gpt_runtime("torch", "mps") == "torch" and engine.gpt_runtime("mlx", "cpu") == "mlx"
-    assert engine.parse_args([]).gpt_runtime == "auto"
+        assert engine.runtime_for("auto", dev, native) == "torch"     # Windows and Linux keep upstream's code
+    assert engine.runtime_for("torch", "mps", native) == "torch" and engine.runtime_for(native, "cpu", native) == native
+    assert getattr(engine.parse_args([]), option) == "auto"
+    assert getattr(engine.parse_args([f"--{option.replace('_', '-')}", native]), option) == native
     with pytest.raises(SystemExit):
-        engine.parse_args(["--gpt-runtime", "coreml"])
+        engine.parse_args([f"--{option.replace('_', '-')}", "metal"])
 
 
-def test_mlx_is_installed_on_apple_silicon_only():
+@pytest.mark.parametrize("package", ["mlx", "coremltools"])
+def test_apple_runtimes_are_installed_on_apple_silicon_only(package):
     from packaging.requirements import Requirement
     lines = (ROOT / "vendor" / "tts-engine" / "requirements-tts.txt").read_text(encoding="utf-8").splitlines()
-    req = Requirement(next(ln for ln in lines if ln.startswith("mlx")).split("#")[0].strip())
+    req = Requirement(next(ln for ln in lines if ln.startswith(package + "==")).split("#")[0].strip())
     machines = {("win32", "AMD64"): False, ("linux", "x86_64"): False, ("linux", "aarch64"): False,
                 ("darwin", "x86_64"): False, ("darwin", "arm64"): True}
     for (plat, machine), wanted in machines.items():

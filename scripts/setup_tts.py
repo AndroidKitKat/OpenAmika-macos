@@ -84,7 +84,7 @@ from typing import Any, Callable, Optional
 
 ROOT = Path(__file__).resolve().parent.parent
 SOURCE_ENGINE = ROOT / "vendor" / "tts-engine"
-ENGINE_FILES = ("main.py", "mlx_t2s.py", "requirements-tts.txt", "README.md", "LICENSE", "THIRD_PARTY_NOTICES.md")
+ENGINE_FILES = ("main.py", "mlx_t2s.py", "coreml_vocoder.py", "requirements-tts.txt", "README.md", "LICENSE", "THIRD_PARTY_NOTICES.md")
 IS_WIN = os.name == "nt"
 IS_MAC = sys.platform == "darwin"
 IS_LINUX = sys.platform.startswith("linux")
@@ -1603,7 +1603,7 @@ mods = ["torch", "torchaudio", "transformers", "onnxruntime", "pyopenjtalk", "nl
         "fast_langdetect", "x_transformers", "matplotlib", "resampy", "ffmpeg", "ToJyutping", "g2pk2"]
 import platform
 if sys.platform == "darwin" and platform.machine() == "arm64":
-    mods.append("mlx.core")          # the GPT loop on Apple Silicon (requirements-tts.txt installs it there only)
+    mods += ["mlx.core", "coremltools"]   # Apple Silicon's GPT loop and generator (installed there only)
 out, bad, dists = {}, {}, {}
 for m in mods:
     try:

@@ -40,6 +40,7 @@ tqdm==4.70.1
 requests==2.34.2
 huggingface_hub==0.36.2        # also used by setup_tts.py to download the voice
 mlx==0.32.5; sys_platform == 'darwin' and platform_machine == 'arm64'   # the GPT loop on Apple Silicon (mlx_t2s.py)
+coremltools==9.0; sys_platform == 'darwin' and platform_machine == 'arm64'   # SoVITS's generator there (coreml_vocoder.py)
 
 # --- text front-ends ------------------------------------------------------------------------------
 cn2an==0.5.24

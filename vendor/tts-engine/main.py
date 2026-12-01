@@ -162,6 +162,9 @@ DEVICE_RE = re.compile(r"auto|cpu|mps|cuda(?::\d+)?")
 # The GPT loop on Apple Silicon: upstream's loop on MPS takes ~23-26 ms per decode step at batch 2 on an M1, its MLX
 # port (mlx_t2s.py) ~11-12 ms with the same tokens (greedy decoding gives identical ones), so auto takes MLX there.
 GPT_RUNTIMES = ("auto", "torch", "mlx")
+# SoVITS's waveform generator (~80 % of that stage) on an M1: Core ML on the GPU 19-25 % faster than PyTorch on MPS,
+# its output 48.8 dB above the difference (fp16); MLX's convolutions were slower than MPS's (coreml_vocoder.py).
+SOVITS_RUNTIMES = ("auto", "torch", "coreml")
 
 
 # ----------------------------------------------------------------------------- CLI
@@ -212,6 +215,9 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     ap.add_argument("--gpt-runtime", default="auto", choices=GPT_RUNTIMES,
                     help="what runs the GPT (text-to-semantic) loop: auto (MLX on the mps device, else torch), torch "
                          "(upstream's loop) or mlx (mlx_t2s.py, Apple Silicon)")
+    ap.add_argument("--sovits-runtime", default="auto", choices=SOVITS_RUNTIMES,
+                    help="what runs SoVITS's waveform generator: auto (Core ML on the mps device, else torch), torch "
+                         "or coreml (coreml_vocoder.py, Apple Silicon; converted once per voice into --cache-dir)")
     ap.add_argument("--no-warmup", action="store_true")
     ap.add_argument("--cors", action="store_true", help="allow browser pages from any origin (local testing)")
     ap.add_argument("--verbose", action="store_true", help="show upstream GPT-SoVITS console output")
@@ -599,18 +605,26 @@ def accel_options(device: str, no_cuda_graph: bool) -> dict[str, bool]:
     return {"use_cuda_graph": cuda and not no_cuda_graph, "use_flash_attention": cuda}
 
 
-def gpt_runtime(want: str, device: str) -> str:
-    """"mlx" or "torch" for --gpt-runtime ``want`` on ``device``: auto takes MLX on the mps device only."""
-    return "mlx" if want == "mlx" or (want == "auto" and device == "mps") else "torch"
+def runtime_for(want: str, device: str, native: str) -> str:
+    """``native`` ("mlx", "coreml") or "torch" for --gpt-runtime / --sovits-runtime ``want`` on ``device``: auto
+    takes the Apple-native runtime on the mps device only."""
+    return native if want == native or (want == "auto" and device == "mps") else "torch"
+
+
+def engine_module(name: str) -> Any:
+    """A module next to main.py, by path (the process works from the GPT-SoVITS checkout). Raises ImportError where
+    its runtime (mlx, coremltools) is not installed."""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(name, ENGINE_DIR / f"{name}.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
 
 
 def install_mlx_gpt(model: Any) -> str:
     """Replace upstream's batched GPT loop on this decoder instance with its MLX port (TTS.run() looks the method up
     on the instance). Returns a note for /api/health."""
-    import importlib.util
-    spec = importlib.util.spec_from_file_location("mlx_t2s", ENGINE_DIR / "mlx_t2s.py")
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)                     # imports mlx: ImportError where it is not installed
+    mod = engine_module("mlx_t2s")
     model.infer_panel_batch_infer = mod.MLXDecoder(model).infer_panel_batch_infer
     return f"mlx {mod.mx.__version__}"
 
@@ -1091,7 +1105,12 @@ class VoiceEngine:
                 LOG.error("loading %s failed:\n%s", sp.id, q.tail())
                 raise
         self.model_version = str(self.tts.configs.version)
-        self._install_gpt_runtime()
+        a = self.args
+        self._install_native("gpt_runtime", a.gpt_runtime, "mlx", lambda: install_mlx_gpt(self.tts.t2s_model.model))
+        st = Path(sovits).stat()
+        key = hashlib.sha1(f"{Path(sovits).resolve()}|{st.st_size}|{st.st_mtime_ns}".encode()).hexdigest()[:12]
+        self._install_native("sovits_runtime", a.sovits_runtime, "coreml", lambda: engine_module("coreml_vocoder").install(
+            self.tts.vits_model, a.cache_dir.resolve() / "coreml", key))
         self.tts.empty_cache = self._empty_cache
         self.tts.audio_postprocess = self._audio_postprocess
         if "Pro" in version and not getattr(self.tts, "is_v2pro", False):
@@ -1101,19 +1120,20 @@ class VoiceEngine:
         self._refs.clear()
         LOG.info("loaded speaker %s in %.1f s (%s)", sp.id, time.perf_counter() - t0, self.model_version)
 
-    def _install_gpt_runtime(self) -> None:
-        """After every GPT weight load (a speaker switch makes a new decoder): MLX's loop where gpt_runtime says so.
-        Asked for by auto and not installable, upstream's loop stays, with the reason in the log and /api/health."""
-        if gpt_runtime(self.args.gpt_runtime, self.device) == "torch":
-            self.notes["gpt_runtime"] = "torch"
+    def _install_native(self, note: str, want: str, native: str, install: Callable[[], str]) -> None:
+        """After every weight load (a speaker switch makes new models): an Apple-native runtime for one stage where
+        runtime_for says so. Asked for by auto and not installable, upstream's torch code stays, with the reason in
+        the log and in /api/health (``note``)."""
+        if runtime_for(want, self.device, native) == "torch":
+            self.notes[note] = "torch"
             return
         try:
-            self.notes["gpt_runtime"] = install_mlx_gpt(self.tts.t2s_model.model)
+            self.notes[note] = install()
         except Exception as e:  # noqa: BLE001
-            if self.args.gpt_runtime == "mlx":
+            if want == native:
                 raise
-            LOG.warning("MLX is not usable here (%s: %s); the GPT stage runs on torch", type(e).__name__, e)
-            self.notes["gpt_runtime"] = f"torch (mlx unavailable: {type(e).__name__})"
+            LOG.warning("%s is not usable here (%s: %s); that stage runs on torch", native, type(e).__name__, e)
+            self.notes[note] = f"torch ({native} unavailable: {type(e).__name__})"
 
     def _audio_postprocess(self, audio, sr, batch_index_list=None, speed_factor=1.0, split_bucket=True,
                            fragment_interval=0.3, super_sampling=False):
