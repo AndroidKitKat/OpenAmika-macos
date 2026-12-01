@@ -99,7 +99,7 @@ def test_a_16_gb_mac_gets_her_eyes_and_an_8_gb_one_is_told_why_not():
 
 @pytest.mark.parametrize("device, speech, embedder, vision", [
     ("cuda", "cuda:0", {"device": "cuda", "dtype": "fp16"}, "cuda"),
-    ("mps", "mps", {"device": "mps", "dtype": "fp16"}, "mps"),
+    ("mps", "mps", {"device": "mps", "dtype": "fp16"}, "mlx"),          # her eyes: MLX, Apple's own runtime
     ("cpu", "cpu", {"device": "cpu", "dtype": "fp32"}, "cpu"),
 ])
 def test_settings_name_the_device_of_each_service(checkout, device, speech, embedder, vision):
@@ -172,8 +172,30 @@ def test_a_first_run_on_apple_silicon_writes_metal_settings(checkout, monkeypatc
     assert got["speech recognition"] == ("OK", "speech on mps") and got["vision (her eyes)"] == ("OK", "vision on mps")
     cfg = json.loads((checkout / "settings.json").read_text("utf-8"))
     assert (cfg["speech_device"], cfg["embedder"]["device"], cfg["embedder"]["dtype"]) == ("mps", "mps", "fp16")
-    assert cfg["vision"] == {**cfg["vision"], "enabled": True, "device": "mps"}
+    assert cfg["vision"] == {**cfg["vision"], "enabled": True, "device": "mlx"}
+    assert got["vision model"] == ("OK", "mlx-community/Qwen3-VL-2B-Instruct-4bit")       # the MLX build is fetched
     assert Path(cfg["speech_python"]).parts == ("envs", "speech", "bin", "python")
+
+
+@pytest.mark.parametrize("device, native", [("mps", True), ("cuda", False), ("cpu", False)])
+def test_her_eyes_get_mlx_on_apple_silicon_only(checkout, monkeypatch, device, native):
+    make_envs(checkout, "vision")
+    vpy = core.env_python(checkout / "envs" / "vision")
+    monkeypatch.setattr(core, "make_env", lambda folder, base_py: (vpy, "created"))
+    monkeypatch.setattr(core, "ensure_torch", lambda *a: None)
+    pips, asked = [], []
+    monkeypatch.setattr(core.base, "pip", lambda vpy, *args: pips.append(args))
+
+    def probe(vpy, modules):
+        asked.append(list(modules))
+        return {"ok": {"torch": "2.10.0", "_cuda_ok": True, "_mps_ok": True, "_gpu": "GPU"}, "bad": {}, "broken": {}}
+
+    monkeypatch.setattr(core, "probe", probe)
+    core.ensure_env("vision", [], device, core.argparse.Namespace(check=False, reinstall=False))
+    files = [Path(a).relative_to(checkout).as_posix() for a in pips[0] if a.endswith(".txt")]
+    assert files == ["vision/requirements.txt"] + (["vision/requirements-mlx.txt"] if native else [])
+    assert ("mlx_vlm" in asked[-1]) is native
+    assert ("requirements-mlx.txt" in rows()["vision (her eyes)"][1]) is native
 
 
 def test_a_venv_python_that_links_to_its_base_python_is_still_named_inside_envs(checkout, tmp_path):
@@ -294,12 +316,17 @@ def test_a_rerun_after_an_interrupted_first_run_ends_with_ok_settings(checkout, 
 
 
 def test_models_named_in_settings_json_are_the_ones_fetched(checkout):
-    assert core.chosen_models() == ("BAAI/bge-m3", "qwen3-vl-2b")
+    assert core.chosen_models("cuda") == ("BAAI/bge-m3", "qwen3-vl-2b", "cuda")
+    assert core.chosen_models("mps") == ("BAAI/bge-m3", "qwen3-vl-2b", "mlx")
     cfg = core.settings_from_example("cuda", True)
     cfg["embedder"]["model"], cfg["vision"]["model"] = "intfloat/multilingual-e5-large", "smolvlm2-500m"
     (checkout / "settings.json").write_text(json.dumps(cfg), "utf-8")
-    assert core.chosen_models() == ("intfloat/multilingual-e5-large", "smolvlm2-500m")
+    assert core.chosen_models("mps") == ("intfloat/multilingual-e5-large", "smolvlm2-500m", "cuda")
     assert core.vision_repo("smolvlm2-500m") == "HuggingFaceTB/SmolVLM2-500M-Video-Instruct"
+    # on mlx the MLX build; a model without one stays the PyTorch repository (the service runs it on mps)
+    assert core.vision_repo("qwen3-vl-2b", "mlx") == "mlx-community/Qwen3-VL-2B-Instruct-4bit"
+    assert core.vision_repo("qwen3-vl-2b", "cuda") == "Qwen/Qwen3-VL-2B-Instruct"
+    assert core.vision_repo("smolvlm2-500m", "mlx") == "HuggingFaceTB/SmolVLM2-500M-Video-Instruct"
     with pytest.raises(core.SetupError, match="does not know"):
         core.vision_repo("no-such-model")
 

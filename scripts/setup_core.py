@@ -88,10 +88,11 @@ TORCH_BUILDS = {"cu128": ("https://download.pytorch.org/whl/cu128", "+cu128"),
                 "pypi": (None, "")}
 # Where her ears, memory and eyes run (find_device: an NVIDIA GPU, else an Apple Silicon GPU through Metal, else the
 # CPU), and what settings.json says for it: speech_device, the embedder's device and dtype, the vision device. fp16
-# runs on Metal as it does on CUDA; the CPU computes in fp32.
+# runs on Metal as it does on CUDA; the CPU computes in fp32. On Apple Silicon her eyes run on MLX, Apple's own array
+# framework ("mlx": a 4-bit build, about 4x faster than PyTorch on mps and half its memory on an M1).
 DEVICE_SETTINGS = {
     "cuda": {"speech_device": "cuda:0", "embedder": {"device": "cuda", "dtype": "fp16"}, "vision": {"device": "cuda"}},
-    "mps": {"speech_device": "mps", "embedder": {"device": "mps", "dtype": "fp16"}, "vision": {"device": "mps"}},
+    "mps": {"speech_device": "mps", "embedder": {"device": "mps", "dtype": "fp16"}, "vision": {"device": "mlx"}},
     "cpu": {"speech_device": "cpu", "embedder": {"device": "cpu", "dtype": "fp32"}, "vision": {"device": "cpu"}},
 }
 VISION_MIN_MIB = 15000        # "auto" gives her eyes to cards of 16 GB and more: next to her ears, memory and voice
@@ -128,6 +129,9 @@ ENV_SPECS = {
                ["torch", "torchvision", "transformers", "accelerate", "qwen_vl_utils", "cv2", "PIL", "numpy", "fastapi",
                 "uvicorn", "websocket"]),
 }
+# On Apple Silicon (device mps) an environment also gets its Apple-native runtime: (requirements, modules that must
+# import). Windows and Linux never install these.
+NATIVE_EXTRAS = {"vision": ("vision/requirements-mlx.txt", ["mlx_vlm"])}
 ROW_NAMES = {"brain": "brain", "speech": "speech recognition", "memory": "memory (embedder)", "vision": "vision (her eyes)"}
 
 PROBE = r"""
@@ -537,6 +541,10 @@ def ensure_torch(vpy: Path, folder: Path, packages: tuple[str, ...], device: str
 def ensure_env(key: str, base_py: list[str], device: str, args: argparse.Namespace) -> Path:
     """One environment: venv, torch, its requirements file (pip only when it changed), then its imports."""
     name, req_rel, torch_pkgs, modules = ENV_SPECS[key]
+    native = NATIVE_EXTRAS.get(key) if device == "mps" else None
+    reqs = [req_rel] + ([native[0]] if native else [])
+    modules = modules + (native[1] if native else [])
+    req_rel = " + ".join(reqs)
     folder = ENVS / name
     if args.check:
         vpy = env_python(folder)
@@ -545,13 +553,12 @@ def ensure_env(key: str, base_py: list[str], device: str, args: argparse.Namespa
         how = "existing"
     else:
         vpy, how = make_env(folder, base_py)
-    req = ROOT / req_rel
     if args.check:      # the constraints file the last install wrote (torch pins), to compare the stamp with
         cons = folder / "openamika-constraints.txt" if torch_pkgs and (folder / "openamika-constraints.txt").is_file() else None
     else:
         cons = ensure_torch(vpy, folder, torch_pkgs, device, args.reinstall)
     stamp = folder / "openamika-requirements.sha256"
-    want = digest(req, *([cons] if cons else []))
+    want = digest(*(ROOT / r for r in reqs), *([cons] if cons else []))
     fresh = stamp.is_file() and stamp.read_text(encoding="utf-8").strip() == want
     if args.check and stamp.is_file() and not fresh:
         # an update (git pull) changed the requirements file since it was installed: the imports may still pass
@@ -559,7 +566,7 @@ def ensure_env(key: str, base_py: list[str], device: str, args: argparse.Namespa
     found = probe(vpy, modules)
     if not args.check and (args.reinstall or not fresh or found["bad"]):
         log(f"installing {req_rel} into {rel(folder)}" + (" (torch stays pinned)" if cons else ""))
-        base.pip(vpy, "-r", str(req), *(["-c", str(cons)] if cons else []))
+        base.pip(vpy, *(a for r in reqs for a in ("-r", str(ROOT / r))), *(["-c", str(cons)] if cons else []))
         stamp.write_text(want, encoding="utf-8")
         found = probe(vpy, modules)
         how += f"; {req_rel} installed"
@@ -738,28 +745,37 @@ def settings_vision_enabled() -> bool:
     return bool((read_settings().get("vision") or {}).get("enabled"))
 
 
-def chosen_models() -> tuple[str, str]:
-    """(embedder model, vision model key) that an existing settings.json names, else settings.example.json's."""
+def chosen_models(device: str) -> tuple[str, str, str]:
+    """(embedder model, vision model key, vision device) that an existing settings.json names, else
+    settings.example.json's models and this machine's vision device."""
     cfg = read_settings()
     emb = (cfg.get("embedder") or {}).get("model") if isinstance(cfg.get("embedder"), dict) else None
-    vis = (cfg.get("vision") or {}).get("model") if isinstance(cfg.get("vision"), dict) else None
-    return str(emb or EMBED_MODEL_DEFAULT), str(vis or VISION_MODEL_DEFAULT)
+    vision = cfg.get("vision") if isinstance(cfg.get("vision"), dict) else {}
+    return (str(emb or EMBED_MODEL_DEFAULT), str(vision.get("model") or VISION_MODEL_DEFAULT),
+            str(vision.get("device") or DEVICE_SETTINGS[device]["vision"]["device"]))
 
 
-def vision_repo(key: str) -> str:
-    """The Hugging Face repository of a vision model key, from vision/vlm_service.py's MODELS (read, not imported)."""
+def vlm_table(name: str) -> dict:
+    """A model table of vision/vlm_service.py (MODELS, MLX_MODELS), read, not imported: key -> repository."""
     import ast
+    tree = ast.parse(VLM_SERVICE.read_text(encoding="utf-8"))
+    table = next(ast.literal_eval(n.value) for n in tree.body if isinstance(n, ast.Assign)
+                 and any(isinstance(t, ast.Name) and t.id == name for t in n.targets))
+    return {str(k): str(v[0] if isinstance(v, tuple) else v) for k, v in table.items()}
+
+
+def vision_repo(key: str, device: str = "cuda") -> str:
+    """The Hugging Face repository the vision service loads for a model key on that device: its MLX build on mlx (the
+    PyTorch one when it has none: the service then runs it on mps), else the one in MODELS."""
     try:
-        tree = ast.parse(VLM_SERVICE.read_text(encoding="utf-8"))
-        table = next(ast.literal_eval(n.value) for n in tree.body if isinstance(n, ast.Assign)
-                     and any(isinstance(t, ast.Name) and t.id == "MODELS" for t in n.targets))
-        models = {str(k): str(v[0]) for k, v in table.items()}
+        models = vlm_table("MODELS")
+        native = vlm_table("MLX_MODELS") if device == "mlx" else {}
     except (OSError, SyntaxError, ValueError, TypeError, AttributeError, IndexError, StopIteration):
-        models = {VISION_MODEL_DEFAULT: "Qwen/Qwen3-VL-2B-Instruct"}
+        models, native = {VISION_MODEL_DEFAULT: "Qwen/Qwen3-VL-2B-Instruct"}, {}
     if key not in models:
         raise SetupError(f"settings.json names the vision model {key!r}, which vision/vlm_service.py does not know "
                          f"(it knows {', '.join(sorted(models))}): fix \"vision\": {{\"model\": …}} in settings.json")
-    return models[key]
+    return native.get(key) or models[key]
 
 
 def ensure_settings(device: str, vision_on: bool, args: argparse.Namespace) -> None:
@@ -913,7 +929,7 @@ def main(argv: Optional[list[str]] = None) -> int:
                    f"not installed ({why.removeprefix('skipped: ')})")
             vision_on = (ENVS / "vision").is_dir() or args.vision == "on" or settings_vision_enabled()
         needs = () if args.check else ("Python",)
-        emb_model, vis_key = chosen_models()           # an existing settings.json may name other models
+        emb_model, vis_key, vis_device = chosen_models(device)   # an existing settings.json may name others
         steps.run("brain", ensure_env, "brain", base_py, device, args, needs=needs)
         steps.run("speech recognition", ensure_env, "speech", base_py, device, args, needs=needs)
         steps.run("speech model", ensure_speech_model, args)
@@ -925,9 +941,10 @@ def main(argv: Optional[list[str]] = None) -> int:
         if vision_on:
             eyes = steps.run("vision (her eyes)", ensure_env, "vision", base_py, device, args, needs=needs)
             steps.run("vision model", lambda: ensure_hf_model(
-                "vision model", eyes, ENVS / "vision", vision_repo(vis_key),
-                ["vision/vlm_service.py", "--download", "--model", vis_key],
-                "~4.3 GB" if vis_key == VISION_MODEL_DEFAULT else "size depends on the model", args),
+                "vision model", eyes, ENVS / "vision", vision_repo(vis_key, vis_device),
+                ["vision/vlm_service.py", "--download", "--model", vis_key, "--device", vis_device],
+                ("~1.7 GB" if vis_device == "mlx" else "~4.3 GB") if vis_key == VISION_MODEL_DEFAULT else
+                "size depends on the model", args),
                 needs=("vision (her eyes)",))
         else:
             row("-- ", "vision (her eyes)", why)

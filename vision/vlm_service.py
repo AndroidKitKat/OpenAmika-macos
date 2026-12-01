@@ -18,6 +18,11 @@ Ollama; these run on one consumer GPU next to the rest of the stack):
     smolvlm2-2.2b   HuggingFaceTB/SmolVLM2-2.2B-Instruct        (~5 GB bf16, EN-centric)
     smolvlm2-500m   HuggingFaceTB/SmolVLM2-500M-Video-Instruct  (~1.2 GB bf16, tiny)
 
+On Apple Silicon the default runs through MLX, Apple's own array framework, from a 4-bit build
+(MLX_MODELS; --device mlx, which "auto" picks there): ~1 s per description on an M1 and ~2 GB,
+against ~3.5-5.5 s and ~5.3 GB for PyTorch on mps. Elsewhere, and for a model without an MLX
+build, PyTorch runs it (cuda, mps, cpu).
+
 Launch (normally done by launch.py from the `vision` block in settings.json):
     python vlm_service.py --port 8014 --feed-url ws://127.0.0.1:53000/ws/vlm_feed
     python vlm_service.py --download --model qwen3-vl-2b     # fetch the weights now (scripts/setup_core.py)
@@ -39,21 +44,56 @@ DEFAULT_PROMPT_ZH = (
     "请聚焦主要主体、其动作以及环境。只输出描述本身，不要开场白。"
 )
 
-DEVICE_KINDS = ("cuda", "mps", "cpu")       # the order "auto" tries them in
+DEVICE_KINDS = ("cuda", "mlx", "mps", "cpu")       # the order "auto" tries them in
+# The pixel budget of a Qwen frame, as the original service had it: keeps latency low.
+QWEN_PIXELS = {"min_pixels": 28 * 28 * 4, "max_pixels": 28 * 28 * 128}
+# Apple-native (MLX) builds: model key -> repository. 4-bit: on an M1 it names the same animal, colours and setting as
+# bf16 PyTorch on the test images, in about a fifth of the time and under half the memory.
+MLX_MODELS = {"qwen3-vl-2b": "mlx-community/Qwen3-VL-2B-Instruct-4bit"}
 
 
-def resolve_device(requested: str, torch) -> str:
-    """The device for `requested` (cuda, cuda:N, mps, cpu or auto): itself when this torch can run on it, else the
-    first of cuda, mps (Apple Silicon, Metal), cpu that it can ("auto" always asks for that one)."""
+def mlx_ready(key: str) -> bool:
+    """Can MLX run this model here: an MLX build of it, an Apple Silicon Mac, and mlx-vlm installed?"""
+    import importlib.util
+    import platform
+    import sys
+    return (key in MLX_MODELS and sys.platform == "darwin" and platform.machine() == "arm64"
+            and importlib.util.find_spec("mlx_vlm") is not None)
+
+
+def resolve_device(requested: str, torch, native: bool = False) -> str:
+    """The device for `requested` (cuda, cuda:N, mlx, mps, cpu or auto): itself when it can run here, else the first
+    of cuda, mlx (when `native`: MLX can run the model), mps (PyTorch on Apple Silicon), cpu that can ("auto" always
+    asks for that one)."""
     want = (requested or "auto").strip().lower()
     kind = want.split(":")[0]
     if kind not in (*DEVICE_KINDS, "auto") or (kind != "cuda" and ":" in want):
-        raise ValueError(f"unknown device {requested!r}: use cuda, cuda:N, mps, cpu or auto")
+        raise ValueError(f"unknown device {requested!r}: use cuda, cuda:N, mlx, mps, cpu or auto")
     mps = getattr(torch.backends, "mps", None)
-    have = {"cuda": torch.cuda.is_available(), "mps": bool(mps is not None and mps.is_available()), "cpu": True}
+    have = {"cuda": torch.cuda.is_available(), "mlx": native, "mps": bool(mps is not None and mps.is_available()),
+            "cpu": True}
     if kind != "auto" and have[kind]:
         return want
     return next(k for k in DEVICE_KINDS if have[k])
+
+
+def cached_snapshot(repo: str) -> bool:
+    """Is a snapshot of `repo` in the local Hugging Face cache? A plain filesystem check, made before the Hub
+    libraries are imported (their offline switch is read at import time)."""
+    import os
+    from pathlib import Path
+    hub = os.environ.get("HF_HUB_CACHE") or str(Path(os.environ.get("HF_HOME") or Path.home() / ".cache" / "huggingface") / "hub")
+    snapshots = Path(hub) / ("models--" + repo.replace("/", "--")) / "snapshots"
+    return any((p / "config.json").is_file() for p in snapshots.glob("*")) if snapshots.is_dir() else False
+
+
+def stay_offline() -> None:
+    """The model is in the local cache: never ask the Hub. `local_files_only` alone was not enough: transformers
+    still sent a HEAD for processor_config.json, one reset connection closed the Hub client, and the RuntimeError
+    that followed killed the service (2026-10-31, 2026-11-02)."""
+    import os
+    os.environ.setdefault("HF_HUB_OFFLINE", "1")
+    os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
 
 
 MODELS = {
@@ -80,33 +120,16 @@ class SmallVLM:
         self._cached_prompt: Optional[str] = None
         self._cached_text: Optional[str] = None
 
-    @staticmethod
-    def _cached_snapshot(repo: str) -> bool:
-        """Is a snapshot of `repo` in the local Hugging Face cache? A plain filesystem check, made before the
-        Hub libraries are imported (their offline switch is read at import time)."""
-        import os
-        from pathlib import Path
-        hub = os.environ.get("HF_HUB_CACHE") or str(Path(os.environ.get("HF_HOME") or Path.home() / ".cache" / "huggingface") / "hub")
-        snapshots = Path(hub) / ("models--" + repo.replace("/", "--")) / "snapshots"
-        return any((p / "config.json").is_file() for p in snapshots.glob("*")) if snapshots.is_dir() else False
-
     def load(self):
         import os
         import torch
 
-        cached = self._cached_snapshot(self.repo)
+        cached = cached_snapshot(self.repo)
         if cached:
-            # The model is in the local cache: never ask the Hub. `local_files_only` alone was not enough —
-            # transformers still sent a HEAD for processor_config.json, one reset connection closed the Hub
-            # client, and the RuntimeError that followed killed the service (2026-10-31, 2026-11-02).
-            os.environ.setdefault("HF_HUB_OFFLINE", "1")
-            os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
+            stay_offline()
         from transformers import AutoProcessor, AutoModelForImageTextToText
 
-        kwargs = {}
-        if self.family == "qwen":
-            # same small pixel budget as the original service — keeps latency low
-            kwargs = {"min_pixels": 28 * 28 * 4, "max_pixels": 28 * 28 * 128}
+        kwargs = QWEN_PIXELS if self.family == "qwen" else {}
         try:
             self._processor = AutoProcessor.from_pretrained(self.repo, local_files_only=cached, **kwargs)
             self._model = AutoModelForImageTextToText.from_pretrained(
@@ -162,6 +185,43 @@ class SmallVLM:
         if "Assistant:" in text:                       # SmolVLM chat-template artifact
             text = text.split("Assistant:")[-1].strip()
         return text
+
+
+class MlxVLM:
+    """The same service on MLX (MLX_MODELS): SmallVLM's interface, so the inference loop does not know which runs.
+    mlx-vlm prepares the image inside generate(), so preprocess() only pairs the frame with its prompt."""
+
+    def __init__(self, key: str, max_tokens: int = 60):
+        self.key, self.repo, self.device, self.max_tokens = key, MLX_MODELS[key], "mlx", max_tokens
+        self._model = self._processor = None
+        self._cached_prompt: Optional[str] = None
+        self._cached_text: Optional[str] = None
+
+    def load(self):
+        if cached_snapshot(self.repo):
+            stay_offline()
+        from mlx_vlm import load
+        self._model, self._processor = load(self.repo)
+        image_processor = self._processor.image_processor
+        image_processor.min_pixels, image_processor.max_pixels = QWEN_PIXELS["min_pixels"], QWEN_PIXELS["max_pixels"]
+
+    @property
+    def is_loaded(self) -> bool:
+        return self._model is not None
+
+    def preprocess(self, image, prompt: str) -> Any:
+        if self._cached_prompt != prompt:
+            from mlx_vlm.prompt_utils import apply_chat_template
+            self._cached_text = apply_chat_template(self._processor, self._model.config, prompt, num_images=1)
+            self._cached_prompt = prompt
+        return image, self._cached_text
+
+    def generate(self, inputs: Any) -> str:
+        from mlx_vlm import generate
+        image, text = inputs
+        out = generate(self._model, self._processor, text, image=[image], max_tokens=self.max_tokens,
+                       temperature=0.0, verbose=False)
+        return out.text.strip()
 
 
 # ---------------------------------------------------------------------------
@@ -361,17 +421,22 @@ class InferenceLoop:
 
 # ---------------------------------------------------------------------------
 
-def download(key: str) -> int:
+def download(key: str, device: str) -> int:
     """Put a model into the Hugging Face cache now (scripts/setup_core.py), so the first start does not wait for it:
-    the repository's files (no ONNX / GGUF variants), then its processor is loaded once from the cache as a check."""
-    repo = MODELS[key][0]
+    the repository's files (no ONNX / GGUF variants), then its processor is loaded once from the cache as a check.
+    On mlx it is the MLX build, loaded once by mlx-vlm."""
+    repo = MLX_MODELS[key] if device == "mlx" else MODELS[key][0]
     t0 = time.time()
     try:
         from huggingface_hub import snapshot_download
         path = snapshot_download(repo, ignore_patterns=["onnx/*", "*.onnx", "*.onnx_data", "*.gguf", "*.msgpack", "*.h5",
                                                         "*.ot", "*.tflite"])
-        from transformers import AutoProcessor
-        AutoProcessor.from_pretrained(path)
+        if device == "mlx":
+            from mlx_vlm import load
+            load(path)
+        else:
+            from transformers import AutoProcessor
+            AutoProcessor.from_pretrained(path)
     except Exception as error:  # noqa: BLE001  (reported in one line for the setup summary)
         print(f"[vlm] download failed: {type(error).__name__}: {str(error)[:300]}", flush=True)
         return 1
@@ -389,15 +454,16 @@ def main():
                         help="max descriptions per second (GPU duty-cycle cap)")
     parser.add_argument("--change-threshold", type=float, default=5.0,
                         help="mean abs diff on a 64x48 gray signature; below = skip")
-    parser.add_argument("--device", default="auto", help="cuda, cuda:N, mps, cpu or auto (the first of them this "
-                                                         "torch can use); one it cannot use falls back the same way")
+    parser.add_argument("--device", default="auto", help="cuda, cuda:N, mlx, mps, cpu or auto (the first of them "
+                                                         "that can run here); one that cannot falls back the same way")
     parser.add_argument("--check", action="store_true", help="verify imports only")
     parser.add_argument("--download", action="store_true",
                         help="download the model into the Hugging Face cache and check that its processor loads, then exit")
     args = parser.parse_args()
 
     if args.download:
-        raise SystemExit(download(args.model))
+        import torch
+        raise SystemExit(download(args.model, resolve_device(args.device, torch, native=mlx_ready(args.model))))
 
     if args.check:
         import importlib.util
@@ -415,7 +481,9 @@ def main():
 
     state = State()
     import torch
-    model = SmallVLM(args.model, device=resolve_device(args.device, torch), max_tokens=args.max_tokens)
+    device = resolve_device(args.device, torch, native=mlx_ready(args.model))
+    model = (MlxVLM(args.model, max_tokens=args.max_tokens) if device == "mlx" else
+             SmallVLM(args.model, device=device, max_tokens=args.max_tokens))
     print(f"[vlm] loading {model.repo} on {model.device} (--device {args.device}) …", flush=True)
     t0 = time.time()
     model.load()

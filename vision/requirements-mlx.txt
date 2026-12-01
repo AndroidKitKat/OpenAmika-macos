@@ -1,0 +1,6 @@
+# Her eyes on Apple Silicon through MLX, Apple's own array framework (vision/vlm_service.py, --device mlx).
+# scripts/setup_core.py installs it into envs/vision on macOS only, after vision/requirements.txt; Windows and Linux
+# keep PyTorch. Tested on an M1 (macOS 27) with mlx 0.32.5 and mlx-vlm 0.8.1: Qwen3-VL-2B 4-bit,
+# mlx-community/Qwen3-VL-2B-Instruct-4bit.
+mlx==0.32.5; sys_platform == "darwin" and platform_machine == "arm64"
+mlx-vlm==0.8.1; sys_platform == "darwin" and platform_machine == "arm64"

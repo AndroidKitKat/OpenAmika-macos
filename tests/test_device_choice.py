@@ -54,8 +54,26 @@ def test_each_process_runs_where_it_is_asked_when_it_can_else_on_the_first_that_
 @pytest.mark.parametrize("process", sorted(RESOLVERS))
 @pytest.mark.parametrize("asked", ["gpu", "metal", "mps:0", "cpu:1"])
 def test_a_device_it_does_not_know_is_refused(process, asked):
-    with pytest.raises(ValueError, match="cuda, cuda:N, mps, cpu or auto"):
+    with pytest.raises(ValueError, match="unknown device .*: use cuda, cuda:N, (mlx, )?mps, cpu or auto"):
         RESOLVERS[process](asked, APPLE_SILICON)
+
+
+@pytest.mark.parametrize("asked, torch, native, got", [
+    ("auto", APPLE_SILICON, True, "mlx"),                     # Apple's own runtime first on a Mac that has it
+    ("mlx", APPLE_SILICON, True, "mlx"),
+    ("mlx", APPLE_SILICON, False, "mps"),                     # no MLX build of the model, or mlx-vlm missing
+    ("mps", APPLE_SILICON, True, "mps"),                      # PyTorch on Metal when asked
+    ("auto", machine(cuda=True), True, "cuda"),
+    ("mlx", machine(cuda=True), False, "cuda"),               # a Mac's settings.json on a PC
+    ("mlx", NO_GPU, False, "cpu"),
+])
+def test_her_eyes_run_on_mlx_where_it_can(asked, torch, native, got):
+    assert VISION.resolve_device(asked, torch, native=native) == got
+
+
+def test_only_models_with_an_mlx_build_run_on_mlx():
+    assert set(VISION.MLX_MODELS) <= set(VISION.MODELS)
+    assert VISION.mlx_ready("smolvlm2-500m") is False
 
 
 def test_the_embedder_computes_in_fp32_on_the_cpu_and_keeps_half_precision_on_a_gpu():
