@@ -347,6 +347,43 @@ def test_linux_on_arm_takes_the_torch_pair_that_exists_for_it():
     assert st.TORCH_CUDA_NAME in ("CUDA 12.8", "CUDA 13.0")
 
 
+def test_a_mac_always_gets_the_pypi_torch_that_runs_on_its_gpu(monkeypatch, tmp_path):
+    """The PyTorch CPU index has no "+cpu" build for macOS, so --cpu cannot change the build there; Windows and
+    Linux keep CUDA with an NVIDIA GPU and the CPU build with --cpu or without one."""
+    args = lambda **k: type("A", (), {"cpu": False, "device": "auto", **k})()   # noqa: E731
+    monkeypatch.setattr(st, "IS_MAC", True)
+    assert {st.pick_device(args()), st.pick_device(args(cpu=True)), st.pick_device(args(device="cuda"))} == {"mac"}
+    monkeypatch.setattr(st, "IS_MAC", False)
+    monkeypatch.setattr(st, "has_nvidia_gpu", lambda: True)
+    assert st.pick_device(args()) == "cuda" and st.pick_device(args(cpu=True)) == "cpu"
+    monkeypatch.setattr(st, "has_nvidia_gpu", lambda: False)
+    assert st.pick_device(args()) == "cpu" and st.pick_device(args(device="cuda")) == "cuda"
+    calls = []
+    monkeypatch.setattr(st, "check_platform", lambda vpy: None)
+    monkeypatch.setattr(st, "pip", lambda vpy, *a: calls.append(a))
+    monkeypatch.setattr(st.subprocess, "run", lambda *a, **k: type("P", (), {
+        "stdout": json.dumps({"error": "ModuleNotFoundError: No module named 'torch'"}), "returncode": 0})())
+    (tmp_path / ".venv" / "bin").mkdir(parents=True)
+    with contextlib.redirect_stdout(io.StringIO()):
+        st.ensure_torch(tmp_path / ".venv" / "bin" / "python", "mac", False)
+    want = f"torch=={st.TORCH_VERSION}"
+    assert calls == [(want, f"torchaudio=={st.TORCH_VERSION}")]          # PyPI: no index, no local tag
+
+
+@pytest.mark.parametrize("probe,says", [({"cuda": True, "mps": False, "gpu": "NVIDIA GeForce RTX 5080"},
+                                         "CUDA OK on NVIDIA GeForce RTX 5080"),
+                                        ({"cuda": False, "mps": True, "gpu": ""}, "Apple GPU (MPS) OK"),
+                                        ({"cuda": False, "mps": False, "gpu": ""}, "no CUDA (CPU)")])
+def test_the_imports_row_names_the_gpu_the_voice_server_will_use(monkeypatch, probe, says):
+    ok = {"torch": "2.9.1", "librosa": "0.10.2", **probe}
+    monkeypatch.setattr(st.subprocess, "run", lambda *a, **k: type("P", (), {
+        "stdout": json.dumps({"ok": ok, "bad": {}, "dists": {}}), "stderr": "", "returncode": 0})())
+    st.ROWS.clear()
+    with contextlib.redirect_stdout(io.StringIO()):
+        st.verify_imports(Path("python"))
+    assert st.ROWS[-1][0] == "OK " and st.ROWS[-1][2] == f"2 packages import; torch 2.9.1; {says}"
+
+
 def test_a_damaged_torch_is_installed_again_but_a_fresh_one_once(monkeypatch, tmp_path):
     """pip calls an installed torch satisfied even when its files are damaged: the same build goes in place again
     (--force-reinstall); a fresh venv gets one plain install, and a too-long folder is left to its own hint."""
