@@ -24,6 +24,7 @@ def checkout(tmp_path, monkeypatch):
     (tmp_path / "brain").mkdir()
     monkeypatch.setattr(core, "ROOT", tmp_path)
     monkeypatch.setattr(core, "ENVS", tmp_path / "envs")
+    monkeypatch.setattr(core, "swift_found", lambda: False)      # never builds her pet window from a test on a Mac
     core.ROWS.clear()
     return tmp_path
 
@@ -317,8 +318,9 @@ def test_a_rerun_after_an_interrupted_first_run_ends_with_ok_settings(checkout, 
     assert made == ["brain", "speech", "embed", "vision"]
     assert got["settings.json"][0] == "OK" and not any(mark == "!!" for mark, _ in got.values())
     assert got["vision model"] == ("OK", "Qwen/Qwen3-VL-2B-Instruct")
-    assert list(got)[-2:] == ["settings.json", "brain/.env"]                 # written after the environments
-    assert (".\\Start_OpenAmika.bat" if core.IS_WIN else "launch.py") in out.getvalue()      # PowerShell needs the .\
+    assert [n for n in got if n != "pet window"][-2:] == ["settings.json", "brain/.env"]   # after the environments
+    start = ".\\Start_OpenAmika.bat" if core.IS_WIN else "./Start_OpenAmika.command" if core.IS_MAC else "launch.py"
+    assert start in out.getvalue()                                         # PowerShell needs the .\
 
 
 def test_models_named_in_settings_json_are_the_ones_fetched(checkout):
@@ -384,6 +386,91 @@ def test_check_on_an_empty_checkout_lists_everything_and_changes_nothing(checkou
     assert got["vision (her eyes)"] == ("--", "not installed yet: this script installs them on this GPU")
     assert "Not ready: run this script without --check" in out.getvalue()
     assert sorted(p.name for p in checkout.iterdir()) == [".env.example", "brain", "settings.example.json"]
+
+
+# ---- her desktop pet window on a Mac: built with the rest when Swift is there ---------------------------------------
+@pytest.fixture()
+def pet_sources(checkout, monkeypatch):
+    """A checkout with pet-macos/ on a Mac; build_pet_macos.py played: it makes the app and stamps its sources."""
+    apple_silicon(monkeypatch)
+    (checkout / "pet-macos").mkdir()
+    (checkout / "pet-macos" / "main.swift").write_text("print(1)\n", "ascii")
+    builds = []
+    real_run = core.subprocess.run
+
+    def run(cmd, *a, **kw):
+        if any(str(part).endswith("build_pet_macos.py") for part in cmd):
+            builds.append(cmd)
+            binary = checkout / "envs" / "pet" / "OpenAmika.app" / "Contents" / "MacOS" / "OpenAmika"
+            binary.parent.mkdir(parents=True, exist_ok=True)
+            binary.write_text("app", "ascii")
+            stamp = checkout / "envs" / "pet" / "openamika-source.sha256"
+            stamp.write_text(core_pet_digest(checkout) + "\n", "ascii")
+            return core.subprocess.CompletedProcess(cmd, 0)
+        return real_run(cmd, *a, **kw)
+
+    monkeypatch.setattr(core.subprocess, "run", run)
+    return builds
+
+
+def core_pet_digest(checkout):
+    from build_pet_macos import source_digest
+    return source_digest(checkout / "pet-macos")
+
+
+def run_pet_step(*argv):
+    core.ROWS.clear()
+    steps = core.base.Steps()
+    steps.run("pet window", core.ensure_pet_window, core.argparse.Namespace(check="--check" in argv))
+    return rows()["pet window"], steps.failed
+
+
+def test_the_pet_window_is_built_once_and_again_when_its_sources_change(checkout, pet_sources, monkeypatch):
+    monkeypatch.setattr(core, "swift_found", lambda: True)
+    assert run_pet_step("--check") == (("!!", "not built yet: run this script without --check to build it"),
+                                       ["pet window"])
+    assert pet_sources == []                                               # --check builds nothing
+    (mark, detail), failed = run_pet_step()
+    assert mark == "OK" and "built" in detail and len(pet_sources) == 1 and failed == []
+    assert run_pet_step("--check")[0] == ("OK", f"{core.rel(checkout / 'envs' / 'pet' / 'OpenAmika.app')} "
+                                                "(built from this pet-macos/)")
+    run_pet_step()
+    assert len(pet_sources) == 1                                           # in place: not built again
+    (checkout / "pet-macos" / "main.swift").write_text("print(2)\n", "ascii")   # an update changed her window
+    (mark, detail), failed = run_pet_step("--check")
+    assert mark == "!!" and detail.startswith("pet-macos/ changed since it was built") and failed == ["pet window"]
+    run_pet_step()
+    assert len(pet_sources) == 2 and run_pet_step("--check")[0][0] == "OK"
+    (checkout / "pet-macos" / ".DS_Store").write_bytes(b"\0")             # Finder's files are no change
+    assert run_pet_step("--check")[0][0] == "OK"
+
+
+def test_without_swift_the_pet_window_is_informational_and_check_still_passes(checkout, pet_sources):
+    (mark, detail), failed = run_pet_step("--check")
+    assert mark == "--" and "xcode-select --install" in detail and "browser" in detail and failed == []
+    assert run_pet_step()[0][0] == "--" and pet_sources == []
+
+
+def test_a_mac_setup_ends_with_the_voice_step_left_to_the_person(checkout, monkeypatch):
+    monkeypatch.setattr(core, "ensure_env", lambda key, *a: (make_envs(checkout, core.ENV_SPECS[key][0]),
+                                                             core.row("OK ", core.ROW_NAMES[key], "made"))[0])
+    monkeypatch.setattr(core.base, "find_base_python", lambda explicit: (["python3.11"], (3, 11, 9)))
+    monkeypatch.setattr(core, "gpu_info", lambda: None)
+    apple_silicon(monkeypatch)
+    monkeypatch.setattr(core, "ensure_speech_model", lambda args: core.row("OK ", "speech model", "verified"))
+    monkeypatch.setattr(core, "ensure_hf_model", lambda label, *rest: core.row("OK ", label, "cached"))
+    with contextlib.redirect_stdout(io.StringIO()) as out:
+        assert core.main(["--no-token-prompt"]) == 0
+    text = out.getvalue()
+    assert rows()["pet window"][0] == "--"                               # the fixture's Mac has no Swift
+    assert "One step is left, and only you can do it" in text and "accept yourself (type yes)" in text
+    voice = core.rel(core.env_python(checkout / "envs" / "brain")) + " " + str(Path("scripts", "setup_tts.py"))
+    assert f"1. {voice}" in text and "2. ./Start_OpenAmika.command" in text
+    (checkout / "vendor" / "tts-engine").mkdir(parents=True)
+    (checkout / "vendor" / "tts-engine" / "install.json").write_text("{}", "ascii")   # her voice is in place
+    with contextlib.redirect_stdout(io.StringIO()) as out:
+        core.main(["--no-token-prompt"])
+    assert "One step is left" not in out.getvalue() and "Done. Next:" in out.getvalue()
 
 
 def test_the_windows_entry_point_parses_and_needs_no_bom():

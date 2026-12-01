@@ -11,6 +11,7 @@ The Use page's "Install and open" runs this script too (speech/pet_window.py). E
 """
 from __future__ import annotations
 
+import hashlib
 import plistlib
 import shutil
 import subprocess
@@ -22,6 +23,18 @@ SOURCE = ROOT / 'pet-macos'
 OUT = ROOT / 'envs' / 'pet'
 APP = OUT / 'OpenAmika.app'                       # pet.py HOST_APP, speech/pet_window.py HOST_APP
 SCRATCH = OUT / 'build'
+STAMP = OUT / 'openamika-source.sha256'           # the sources APP was built from (setup_core.py ensure_pet_window)
+
+
+def source_digest(source: Path = SOURCE) -> str:
+    """SHA-256 over the files of pet-macos/ (names and contents; hidden ones such as .DS_Store or a .build folder left
+    out): a rebuild is due when it differs from STAMP."""
+    digest = hashlib.sha256()
+    for path in sorted(p for p in source.rglob('*') if p.is_file()):
+        if any(part.startswith('.') for part in path.relative_to(source).parts):
+            continue
+        digest.update(path.relative_to(source).as_posix().encode() + b'\0' + path.read_bytes() + b'\0')
+    return digest.hexdigest()
 
 
 def run(command: list) -> None:
@@ -51,6 +64,7 @@ def main() -> int:
         run(['codesign', '--force', '--sign', '-', '--timestamp=none', staging])
         shutil.rmtree(APP, ignore_errors=True)
         staging.rename(APP)
+        STAMP.write_text(source_digest() + '\n', 'ascii')
     except (OSError, subprocess.CalledProcessError) as error:
         print(f'ERROR: her desktop window could not be built: {error}')
         return 1

@@ -34,6 +34,9 @@ What it makes, all inside this folder and all git-ignored:
     settings.json  from settings.example.json, pointing at these environments (an existing one is never changed);
                    written after the environments, so a run stopped half-way never leaves it naming missing ones
     brain/.env     from .env.example: your OpenRouter key goes there, or into the first-run wizard on the Use page
+    envs/pet/      macOS only: her desktop pet window, OpenAmika.app, built from pet-macos/ by
+                   scripts/build_pet_macos.py when Swift (the Xcode Command Line Tools) is there; built again when
+                   pet-macos/ changed (envs/pet/openamika-source.sha256)
 
 Every step prints what it does; the summary at the end has one row per part (OK, -- skipped or informational, !!
 failed, each with its fix) and the exit code is 1 if any row is !! (130 after Ctrl-C). Running it again is the fix
@@ -860,6 +863,45 @@ def ensure_env_file(args: argparse.Namespace) -> None:
                                  "Ollama needs none")
 
 
+# ---- her desktop pet window (macOS) -----------------------------------------------------------------------------
+def swift_found() -> bool:
+    """The Xcode Command Line Tools are installed. /usr/bin/swift exists on every Mac, but without them it only opens
+    Apple's install dialog, so ask xcode-select where the tools are."""
+    try:
+        return subprocess.run(["xcode-select", "-p"], capture_output=True, timeout=10).returncode == 0 \
+            and shutil.which("swift") is not None
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def ensure_pet_window(args: argparse.Namespace) -> None:
+    """envs/pet/OpenAmika.app, built from pet-macos/ when it is missing or older than those sources. Optional: without
+    Swift the row is informational and she opens in the browser instead."""
+    from build_pet_macos import source_digest
+    out = ENVS / "pet"                                               # build_pet_macos.py OUT, APP, STAMP
+    app, stamp = out / "OpenAmika.app", out / "openamika-source.sha256"
+    binary = app / "Contents" / "MacOS" / "OpenAmika"
+    built = binary.is_file() and stamp.is_file() and \
+        stamp.read_text("ascii").strip() == source_digest(ROOT / "pet-macos")
+    if built:
+        row("OK ", "pet window", f"{rel(app)} (built from this pet-macos/)")
+        return
+    why = ("pet-macos/ changed since it was built" if binary.is_file() else "not built yet")
+    if not swift_found():
+        row("-- ", "pet window", f"{why}: building her desktop window needs the Xcode Command Line Tools "
+                                 "(xcode-select --install), then run this script again. Until then she opens in your "
+                                 "browser")
+        return
+    if args.check:
+        raise SetupError(f"{why}: run this script without --check to build it")
+    log("building her desktop pet window (pet-macos/, Swift; the first build takes a few minutes)")
+    if subprocess.run([sys.executable, "-X", "utf8", str(ROOT / "scripts" / "build_pet_macos.py")],
+                      stdin=subprocess.DEVNULL).returncode != 0 or not binary.is_file():
+        raise SetupError("the build failed (its output is above); run this script again, or build it alone: "
+                         "envs/brain/bin/python scripts/build_pet_macos.py. She opens in your browser until then")
+    row("OK ", "pet window", f"{rel(app)} (built; macOS asks once whether OpenAmika may use the microphone)")
+
+
 # ---- main -------------------------------------------------------------------------------------------------------
 def main(argv: Optional[list[str]] = None) -> int:
     ap = argparse.ArgumentParser(description="Set up OpenAmika's brain, ears, memory and eyes (her voice and Live2D model: "
@@ -955,6 +997,8 @@ def main(argv: Optional[list[str]] = None) -> int:
         # a re-run after a failed step finds its own environments instead of a !! row for them)
         steps.run("settings.json", ensure_settings, device, vision_on, args)
         steps.run("brain/.env", ensure_env_file, args)
+        if IS_MAC:
+            steps.run("pet window", ensure_pet_window, args)
     except KeyboardInterrupt:
         row("!! ", "interrupted", "Ctrl-C (run this script again to resume; finished steps are kept)")
         rc = 130
@@ -979,9 +1023,14 @@ def main(argv: Optional[list[str]] = None) -> int:
     else:
         voice = f"{brain_py} {os.path.join('scripts', 'setup_tts.py')}"
         # PowerShell runs nothing from the current folder without .\ (cmd accepts it as well)
-        start = ".\\Start_OpenAmika.bat" if IS_WIN else f"{brain_py} launch.py"
+        start = (".\\Start_OpenAmika.bat" if IS_WIN else "./Start_OpenAmika.command" if IS_MAC else
+                 f"{brain_py} launch.py")
         pad = max(len(voice), len(start), len(cd)) + 3
-        print("Done. Next:")
+        if IS_MAC and not (ROOT / "vendor" / "tts-engine" / "install.json").is_file():
+            print("Done. One step is left, and only you can do it: her voice, her Live2D model and the paper doll come\n"
+                  "under MekaHime's personal-use license, which you read and accept yourself (type yes). Next:")
+        else:
+            print("Done. Next:")
         if cd:
             print(f"  0. {cd.ljust(pad)}go into her folder first: the two lines below run there")
         print(f"  1. {voice.ljust(pad)}her voice, her Live2D model and the paper doll (type yes to accept her license)")
