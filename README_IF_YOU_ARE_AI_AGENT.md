@@ -107,7 +107,7 @@ ever disagree, the code wins, and you should fix this file in the same change.
 
 ## 2. Architecture: processes, ports, environments
 
-`launch.py` (run by `Start_OpenAmika.bat` with the brain python) starts everything in one console, in this order:
+`launch.py` (run by `Start_OpenAmika.bat`, on macOS `Start_OpenAmika.command`, with the brain python) starts everything in one console, in this order:
 the services in `settings.json` → `services` (her voice server; the smart-home ones only after the IoT statement is
 accepted) and the agents in `config/tools.json` autostart entries (when its top-level `enabled` and the entry's
 `enabled` are true), in parallel; then the core one by one, each
@@ -118,13 +118,13 @@ everything this launcher started. Every process binds 127.0.0.1.
 | process | script | environment (Python 3.11) | port (setting) | health | talks to |
 |---|---|---|---|---|---|
 | launcher | `launch.py` | `envs/brain` | – | – | starts and watches the rest; writes `logs/` |
-| speech gateway | `speech/api.py` (FastAPI) | `envs/speech` (torch 2.10.0 + torchaudio, CUDA 12.8) | 53000 (`chat_port`) | `GET /health` | the browser (pages, `WS /ws/dialog`), the brain (Socket.IO client, `HANE_URL`), the voice server (Socket.IO client, `tts_url`), vision (`GET /api/latest`; relays camera frames on `WS /ws/vlm_feed`), messengers (`GET /api/status`) |
+| speech gateway | `speech/api.py` (FastAPI) | `envs/speech` (torch 2.10.0 + torchaudio, CUDA 12.8; on Apple Silicon PyPI's build and `speech/requirements-mlx.txt`: SenseVoiceSmall on MLX, `speech_device` `mlx`) | 53000 (`chat_port`) | `GET /health` | the browser (pages, `WS /ws/dialog`), the brain (Socket.IO client, `HANE_URL`), the voice server (Socket.IO client, `tts_url`), vision (`GET /api/latest`; relays camera frames on `WS /ws/vlm_feed`), messengers (`GET /api/status`) |
 | brain | `brain/webui.py` (Flask-SocketIO) | `envs/brain` (no torch) | 5202 (`brain_port`) | `GET /api/evo/health` | OpenRouter / Alibaba Model Studio / Ollama (LLM roles), the embedder (`POST /embed`), MCP servers (tools) |
-| embedder | `brain/embed_server.py` | `envs/embed` (torch 2.10.0, sentence-transformers) | 8011 (`embedder.port`) | `GET /health` | – (BAAI/bge-m3, cut to 768 dims) |
-| vision (her eyes) | `vision/vlm_service.py` | `envs/vision` (torch 2.10.0 + torchvision 0.25.0, transformers) | 8014 (`vision.port`) | `GET /api/health` | speech (`ws://127.0.0.1:53000/ws/vlm_feed`); only when `vision.enabled` |
+| embedder | `brain/embed_server.py` | `envs/embed` (torch 2.10.0, sentence-transformers; on Apple Silicon on Metal, `embedder.device` `mps`) | 8011 (`embedder.port`) | `GET /health` | – (BAAI/bge-m3, cut to 768 dims) |
+| vision (her eyes) | `vision/vlm_service.py` | `envs/vision` (torch 2.10.0 + torchvision 0.25.0, transformers; on Apple Silicon `vision/requirements-mlx.txt`: Qwen3-VL-2B 4-bit on MLX, `vision.device` `mlx`) | 8014 (`vision.port`) | `GET /api/health` | speech (`ws://127.0.0.1:53000/ws/vlm_feed`); only when `vision.enabled` |
 | messengers | `messengers/service.py` | `envs/speech` | 5215 (`messengers_port`) | `GET /health` | the brain (Socket.IO), Discord / Telegram |
 | pet window (optional: `launch.py --pet`, or the Use page's **Desktop pet** button) | `pet.py` (Windows: pywebview, Microsoft Edge WebView2; macOS: becomes `envs/pet/OpenAmika.app`, from `pet-macos/`) | `envs/brain` + `brain/requirements-pet.txt` (Windows) or `scripts/build_pet_macos.py` (macOS) | – | its process (`logs/pet.log`) | speech (`/use?pet=1`, `WS /ws/dialog`), §8.2 |
-| her voice server | `vendor/tts-engine/main.py` (aiohttp + Socket.IO, GPT-SoVITS v2ProPlus) | `vendor/tts-engine/.venv` (torch 2.9.1, CUDA 12.8) | 8002 (`tts_url`, `services.tts`) | `GET /ping` (`503 loading` for ~20 s, then `ok`) | – |
+| her voice server | `vendor/tts-engine/main.py` (aiohttp + Socket.IO, GPT-SoVITS v2ProPlus) | `vendor/tts-engine/.venv` (torch 2.9.1, CUDA 12.8; on Apple Silicon torch on Metal (`mps`), the GPT stage on MLX and the waveform generator on Core ML: `--gpt-runtime`, `--sovits-runtime`) | 8002 (`tts_url`, `services.tts`) | `GET /ping` (`503 loading` for ~20 s, then `ok`) | – |
 | Ollama (optional) | – | – | 11434 (`local_model_url`, Setup → Brain) | – | – |
 | mosquitto / zigbee2mqtt (optional, IoT) | `IoT/` | – | 1883 / 8080 | – | the `iot` MCP server (`servers/openamika-iot`) |
 | agents bridge (one per enabled helper) | `python -m openamika_agents hermes\|nanomuse`, cwd `servers/openamika-agents` | `envs/brain` (spawned by the brain over stdio; nothing to install) | – (MCP over stdio) | its `health` tool | its helper over HTTP |
@@ -246,6 +246,37 @@ under ~100 characters, because Windows cannot load some DLLs deep in the environ
 long paths enabled (`… DLL load failed while importing _box: The filename or extension is too long.`). Run the
 commands in a normal PowerShell window, not an elevated one: processes started elevated cannot be seen or stopped
 from a normal window later.
+
+**On a Mac**: Apple Silicon (M1 or newer), macOS 14 or newer, 16 GB of memory, ~40 GB free disk, the Xcode Command
+Line Tools (`xcode-select --install`: Git, and Swift for the pet window), and a native arm64 Python 3.11
+(`brew install python@3.11`, python.org's installer, or none when `uv` is installed: the setup runs
+`uv python install 3.11`). No graphics card: her parts run on the Mac's GPU and share its memory. The sequence:
+
+```sh
+git clone https://github.com/zeekk0/OpenAmika.git && cd OpenAmika
+bash scripts/setup_macos.sh                    # §5.2: finds Python 3.11, runs setup_core.py, builds the pet window
+envs/brain/bin/python scripts/setup_tts.py     # §5.3: the person types yes to her license; never run it for them
+./Start_OpenAmika.command                      # §5.5; double-click in Finder works too
+```
+
+What runs where on Apple Silicon, and what was measured on an M1 with 16 GB (macOS 27):
+
+| part | runtime | memory with everything loaded | measured |
+|---|---|---|---|
+| ears (SenseVoiceSmall, `envs/speech`) | MLX | 1.4 GB | about 50 ms per clip (about 800 ms on the CPU) |
+| memory (bge-m3, `envs/embed`) | PyTorch on Metal (`mps`) | 1.8 GB | |
+| eyes (Qwen3-VL-2B 4-bit, `envs/vision`) | MLX | 2.2 GB | about 1.5 s per description (about 12 s on the CPU) |
+| voice (GPT-SoVITS, `vendor/tts-engine`) | PyTorch on Metal; GPT stage on MLX; waveform generator on Core ML | about 4.5 GB | 1.6 to 2.0 s for a 2.4 to 5.3 s line once warm; the first lines after a start are slower |
+
+The whole stack answered its health URLs about 33 s after `launch.py` started. The limits:
+
+- Her parts take ~10 GB of a 16 GB Mac, so a local Ollama model of 27B or more does not fit on the same Mac. The
+  `local model fit` row of `launch.py --check` reads `sysctl hw.memsize` and counts her parts and ~3 GB for macOS.
+- Under 16 GB, `--vision auto` leaves her eyes off.
+- Intel Macs and a Python under Rosetta get the CPU. Both are untested.
+- The pet window cannot route her voice to a named speaker (§8.2).
+
+`launch.py --diagnose` writes one `runtime <part>: …` line per part, with what each running part reports.
 
 ### 5.1 Clone
 
@@ -390,6 +421,13 @@ OpenAmika voice setup summary (402 s)
 Done. Next:  .\Start_OpenAmika.bat   (or double-click it: her voice server starts with the rest; the page opens at http://localhost:53000)
 ```
 
+- On a Mac: `envs/brain/bin/python scripts/setup_tts.py`, the same prompt and steps. On Apple Silicon the voice
+  server is not a CUDA build: torch 2.9.1 from PyPI on Metal (`mps`, fp32), the GPT stage on MLX and the waveform
+  generator converted once to Core ML (`--gpt-runtime auto`, `--sovits-runtime auto`; `/api/health` reports
+  `gpt_runtime` and `sovits_runtime`), and ffmpeg from `brew install ffmpeg` (Opus only). The `torch` row then says
+  Metal and the `imports` row names Apple's GPU. Details and measurements: `vendor/tts-engine/README.md`
+  (*Platforms*, *Performance*). `setup_macos.sh` never runs this script: its summary leaves it to the person
+  because of the license prompt.
 - Unattended (an agent's terminal has no console): ask the person to accept the terms first, then
   `envs\brain\Scripts\python.exe scripts\setup_tts.py --accept-voice-license`. Without a console and without that flag,
   the rows read `!! … not downloaded: her license was not accepted (one license covers her voice, her Live2D model
@@ -738,8 +776,13 @@ ledger's open rows retired); a port held by something that does not answer like 
   requirements file). Make the two files the setup would make, `Copy-Item settings.example.json settings.json` and
   `Copy-Item .env.example brain\.env`, point `brain_python`, `speech_python`, `embedder.python` and `vision.python` in
   `settings.json` at your environments, run `python scripts\download_sensevoice.py`, then `setup_tts.py` as above.
-- **Linux / macOS**: untested. The scripts have Linux paths (`envs/<name>/bin/python`, CUDA or CPU torch); the
-  launcher's process handling and the `.bat` files are Windows-first.
+- **macOS on Apple Silicon**: `bash scripts/setup_macos.sh` (§5, *On a Mac*). It takes the same options as
+  `setup_core.py` (`--cpu`, `--vision`, `--check`, `--reinstall`) and also builds the pet window
+  (`envs/pet/OpenAmika.app`) when the Xcode Command Line Tools are installed; its summary has a `pet window` row,
+  and `--check` exits 1 when the app is missing or `pet-macos/` changed since it was built
+  (`envs/pet/openamika-source.sha256`), which is what `Update_OpenAmika.command` relies on.
+- **Linux**: untested. The scripts have Linux paths (`envs/<name>/bin/python`, CUDA or CPU torch), and the
+  launcher's `PosixHost` runs there on a best-effort basis.
 
 ### 5.7 Updating
 
@@ -1432,7 +1475,9 @@ sides changed), the SenseVoice downloader, and `setup_tts.py` against a local st
 resume, verify, repair, `--from-dir` (also a copy without the doll), banks.json, the paper doll at its own revision
 and before it is pinned).
 Replay tests that need MekaHime's archived corpora skip
-themselves. GitHub Actions runs the same command on Windows and on macOS with Python 3.11 (`.github/workflows/tests.yml`); on macOS `tests/test_launch_host.py` runs the launcher's macOS side for real (ps, lsof, signals) and `tests/test_macos_scripts.py` the `.command` scripts and the update in a throwaway clone. The
+themselves. GitHub Actions runs the same command on Windows and on macOS with Python 3.11 (`.github/workflows/tests.yml`); on macOS `tests/test_launch_host.py` runs the launcher's macOS side for real (ps, lsof, signals) and `tests/test_macos_scripts.py` the `.command` scripts and the update in a throwaway clone. The browser checks in
+`tests/browser` run on Windows and on macOS too (jobs `browser` and `browser-macos`; on macOS the harness gives the
+page a WebAudio microphone, `tests/browser/README.md`). The
 tests resolve their temp folders, so an 8.3 short `TEMP` (a long Windows user name) is fine. On an install in use the
 suite passes too: the tests that guard what ships (the neutral identity in `config/build_f.json`, the OpenRouter
 preset in `config/llm_roles.json`, her persona copies) read git's index (`tests/_shipped.py`,

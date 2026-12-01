@@ -12,7 +12,7 @@
 [![GitHub](https://img.shields.io/badge/GitHub-zeekk0%2FOpenAmika-181717?logo=github)](https://github.com/zeekk0/OpenAmika)
 [![Release](https://img.shields.io/github/v/release/zeekk0/OpenAmika?logo=github&color=d8b4e2)](https://github.com/zeekk0/OpenAmika/releases)
 [![License: MIT](https://img.shields.io/badge/license-MIT-43b581)](LICENSE)
-[![Platform](https://img.shields.io/badge/platform-Windows%20(Linux%20untested)-0078D6?logo=windows&logoColor=white)](#what-you-need)
+[![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20macOS%20(Apple%20Silicon)-0078D6)](#what-you-need)
 [![Python 3.11 | 3.12](https://img.shields.io/badge/python-3.11%20%7C%203.12-3776AB?logo=python&logoColor=white)](https://www.python.org/downloads/release/python-3119/)
 
 [![Hugging Face](https://img.shields.io/badge/%F0%9F%A4%97%20Hugging%20Face-MekaHime%2FMekaHime__Amika-ffcc4d)](https://huggingface.co/MekaHime/MekaHime_Amika)
@@ -30,6 +30,7 @@
 about 40 GB of free disk?
 
 - **Yes** → STEP 1.
+- **A Mac with Apple Silicon (M1 or newer) and 16 GB of memory** → [Install her on a Mac](#install-her-on-a-mac).
 - **No** → talk to her in your browser instead: [mekahime.com/amika](https://www.mekahime.com/amika).
 
 **Rather watch it?** The same 7 steps as a 3-minute video, with fixes and answers for when you get stuck:
@@ -150,6 +151,77 @@ her speak), press the power button, and talk.
 *STEP 1 to STEP 6 follow the step-by-step guide that **metro01** wrote for the MekaHime Discord's help desk.
 Thank you, metro01!*
 
+## Install her on a Mac
+
+You need a Mac with Apple Silicon (M1 or newer), macOS 14 or newer, 16 GB of memory and about 40 GB of free disk.
+Her ears, memory, eyes and voice run on the Mac's own GPU, so no graphics card is needed.
+
+1. Open **Terminal** (Applications → Utilities). Install Apple's command line tools. They bring Git, and Swift for
+   her desktop window:
+
+   ```sh
+   xcode-select --install
+   ```
+
+   If it says `command line tools are already installed`, go on.
+2. Install Python 3.11 with [Homebrew](https://brew.sh): `brew install python@3.11`. Without Homebrew, use the macOS
+   installer from [python.org](https://www.python.org/downloads/release/python-3119/). With
+   [uv](https://docs.astral.sh/uv/) installed, skip this step: the setup gets Python 3.11 through uv.
+3. Download OpenAmika into your home folder:
+
+   ```sh
+   cd ~ && git clone https://github.com/zeekk0/OpenAmika.git && cd OpenAmika
+   ```
+
+4. Run the setup. It downloads several GB of programs and models, so leave the window open:
+
+   ```sh
+   bash scripts/setup_macos.sh
+   ```
+
+   It installs her brain, ears, memory and eyes, and builds her desktop window. You see `OpenAmika setup summary`,
+   lines that start with `OK`, then `Done. One step is left, and only you can do it`.
+5. Install her voice and her model. It shows her license and asks you to type `yes`. Nobody can accept it for you,
+   so the setup in step 4 leaves this command to you:
+
+   ```sh
+   envs/brain/bin/python scripts/setup_tts.py
+   ```
+
+6. Start her. Next time, double-click `Start_OpenAmika.command` in Finder:
+
+   ```sh
+   ./Start_OpenAmika.command
+   ```
+
+   Her page opens at http://localhost:53000 when everything is up, about 33 seconds later. Then do
+   [STEP 7](#step-7--paste-your-openrouter-key-in-her-first-run-window): paste your OpenRouter key in her
+   first-run window.
+
+To stop her, close the Terminal window, or double-click `Stop_OpenAmika.command`. To update her, double-click
+`Update_OpenAmika.command`. It works like the Windows update below. For her desktop window, use
+`Start_OpenAmika_Pet.command` ([Desktop pet mode](#desktop-pet-mode)).
+
+Where each part runs on a Mac, measured on an M1 with 16 GB:
+
+| part | runs on | measured |
+|---|---|---|
+| her ears (SenseVoiceSmall) | MLX, on the GPU | about 50 ms per clip (about 800 ms on the CPU) |
+| her eyes (Qwen3-VL-2B, 4-bit) | MLX, on the GPU | about 1.5 s per description (about 12 s on the CPU) |
+| her memory (bge-m3) | PyTorch on Metal (`mps`) | |
+| her voice (GPT-SoVITS) | GPT stage on MLX, waveform generator on Core ML, the rest on Metal | 1.6 to 2.0 s for a line of 2.4 to 5.3 s, once warm |
+
+The limits on a Mac:
+
+- With everything loaded, her own parts take about 10 GB of a 16 GB Mac's memory: ears 1.4 GB, memory 1.8 GB, eyes
+  2.2 GB and voice about 4.5 GB. On a 16 GB Mac, a 27B model in Ollama does not fit next to them. Use OpenRouter,
+  or Ollama on another computer. `envs/brain/bin/python launch.py --check` says whether your local model fits.
+- Her first lines after a start come slower than the times above.
+- A Mac with less than 16 GB gets no camera eyes unless you ask for them:
+  `bash scripts/setup_macos.sh --vision on`. Intel Macs are untested. Without Apple Silicon she runs on the CPU.
+- Her desktop window plays her voice on the system output, even when the browser tab had picked another speaker.
+  macOS asks once whether **OpenAmika** may use the microphone, and again after each rebuild of her window.
+
 ## Updating her (keeps her memory)
 
 Her memory is in `memory_f` and `brain\memories`. Back them up before anything.
@@ -215,6 +287,9 @@ in your city. She runs on your own PC, with OpenRouter or fully local with Ollam
   | + her camera eyes | about 4.3 GB more: a 16 GB card | | |
   | **Fully Local** (Ollama) | 5.5 GB (about 10 GB with her eyes) | the rest: about 19 GB more for a 27B model | one 32 GB card (RTX 5090), or Ollama on a second PC |
 
+- Or a Mac with Apple Silicon (M1 or newer), macOS 14 or newer and 16 GB of memory. Her ears, memory, eyes and voice
+  share that memory with macOS: about 10 GB of it with everything loaded. See
+  [Install her on a Mac](#install-her-on-a-mac).
 - Python 3.11 (3.12 works too; 3.13 and newer do not, because her voice server needs numpy 1.26.4, which has no
   wheels for them) and Git: STEP 1.
 - About 40 GB of free disk: a full setup takes about 37 GB (about 28 GB without her camera eyes), and
