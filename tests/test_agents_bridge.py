@@ -151,6 +151,20 @@ def test_hermes_health_reports_online_and_bad_key(hermes):
     assert bad["ok"] is False and bad["reason"] == "unauthorized" and "API key" in bad["detail"]
 
 
+def test_hermes_brings_its_browser_forward_on_macos_without_ever_starting_it():
+    from openamika_agents.adapters import hermes as hermes_mod
+    calls = []
+    assert hermes_mod._raise_mac_app("Google Chrome for Testing", run=lambda args, **kw: calls.append(args))
+    (args,) = calls
+    assert args[:2] == ["osascript", "-e"]
+    assert args[2] == ('if application "Google Chrome for Testing" is running then '
+                       'tell application "Google Chrome for Testing" to activate')
+
+    def missing(args, **kw):
+        raise FileNotFoundError("osascript")
+    assert hermes_mod._raise_mac_app("Google Chrome for Testing", run=missing) is False
+
+
 def test_hermes_surface_helpers_pick_the_content_tab_and_find_the_devtools_port(tmp_path):
     from openamika_agents.adapters import hermes as hermes_mod
     targets = [{"type": "page", "url": "about:blank", "id": "a"},
@@ -177,7 +191,8 @@ def test_hermes_rejects_bad_key(hermes):
     assert wait_for(lambda: job.terminal)
     assert job.state == "failed" and "401" in (job.error or "")
     bad = adapter.health()
-    assert "API_SERVER_KEY" in bad["detail"] and "%LOCALAPPDATA%\\hermes\\.env" in bad["detail"]   # where to look
+    home = "%LOCALAPPDATA%\\hermes\\.env" if os.name == "nt" else "~/.hermes/.env"        # Hermes's default home
+    assert "API_SERVER_KEY" in bad["detail"] and home in bad["detail"]   # where to look
 
 
 def test_hermes_copied_home_falls_back_to_a_session_of_its_own(hermes):

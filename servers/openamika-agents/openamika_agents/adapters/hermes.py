@@ -29,6 +29,7 @@ import json
 import os
 import re
 import socket
+import subprocess
 import sys
 import tempfile
 import threading
@@ -92,9 +93,12 @@ def looks_like_question(text: str) -> bool:
 # Hermes drives "Chrome for Testing" through agent-browser, launched by a background service: the window
 # comes up behind whatever the person has open, its first tab is about:blank, and the page the agent
 # navigates to is not necessarily the active tab — so the person "sees nothing happen". After each
-# browser step we activate the content tab (DevTools /json/activate) and raise the window (Win32).
+# browser step we activate the content tab (DevTools /json/activate) and raise the window (Win32; on macOS the app).
 _BROWSER_TOOL_RE = re.compile(r"browser", re.I)
 _CFT_TITLE_SUFFIX = " - Google Chrome for Testing"
+_CFT_APP = "Google Chrome for Testing"
+# where Hermes keeps its .env when HERMES_HOME is not set: its own default on each platform
+DEFAULT_HOME_ENV = "%LOCALAPPDATA%\\hermes\\.env" if os.name == "nt" else "~/.hermes/.env"
 _surface_lock = threading.Lock()
 _surface_last = 0.0
 
@@ -161,6 +165,24 @@ def _raise_windows_titled(suffix: str) -> int:
     return len(found)
 
 
+def _raise_mac_app(app: str, run=subprocess.run) -> bool:
+    """macOS: bring the app to the front if it is running (never start it). True when osascript ran."""
+    script = f'if application "{app}" is running then tell application "{app}" to activate'
+    try:
+        run(["osascript", "-e", script], capture_output=True, timeout=5)
+        return True
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def _raise_browser_window() -> None:
+    """Bring Hermes's Chrome for Testing to the front: its windows by title on Windows, the app on macOS."""
+    if os.name == "nt":
+        _raise_windows_titled(_CFT_TITLE_SUFFIX)
+    elif sys.platform == "darwin":
+        _raise_mac_app(_CFT_APP)
+
+
 def surface_browser(hint: str | None = None, min_gap_s: float = 3.0) -> bool:
     """Best effort, rate limited, never raises: activate Hermes's content tab and raise its window."""
     global _surface_last
@@ -176,7 +198,7 @@ def surface_browser(hint: str | None = None, min_gap_s: float = 3.0) -> bool:
             pick = _pick_content_target(targets, hint)
             if pick and pick.get("id"):
                 httpx.get(f"http://127.0.0.1:{port}/json/activate/{pick['id']}", timeout=2.0)
-        _raise_windows_titled(_CFT_TITLE_SUFFIX)
+        _raise_browser_window()
         return True
     except Exception:
         return False
@@ -264,7 +286,7 @@ class HermesAdapter(Adapter):
         if reason == "unauthorized":
             return {"ok": False, "reason": reason, **base,
                     "detail": "Hermes is running but rejects the API key (HERMES_API_KEY in config/tools.json must "
-                              "equal API_SERVER_KEY in the .env of the Hermes home, %LOCALAPPDATA%\\hermes\\.env by default)"}
+                              f"equal API_SERVER_KEY in the .env of the Hermes home, {DEFAULT_HOME_ENV} by default)"}
         label = f"Hermes {base['version']}" if base["version"] else "Hermes"
         refusal = self.last_refusal
         if refusal and time.time() - float(refusal.get("at") or 0) < REFUSAL_TTL_S:
