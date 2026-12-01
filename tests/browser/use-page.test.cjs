@@ -12,6 +12,10 @@ after(async () => { await browser?.close(); });
 
 // Serve the real UI through routing: no server, models, account, or running stack.
 // Media uses Chromium's synthetic devices. API responses and dialog sockets are fixtures.
+// On macOS an audio capture never settles, even from the synthetic device: macOS attributes the microphone to
+// the process that started the browser and waits for an answer to a prompt that nobody can give. There the
+// microphone is a WebAudio tone instead; the page receives a live audio track from getUserMedia either way.
+const syntheticMic = process.platform === 'darwin';
 async function open(t, viewport = { width: 1440, height: 900 }, deviceScaleFactor = 1, readyAvatar = false, options = {}) {
   const context = await browser.newContext({ viewport, deviceScaleFactor, permissions: ['camera', 'microphone'] });
   t.after(() => context.close());
@@ -54,7 +58,7 @@ async function open(t, viewport = { width: 1440, height: 900 }, deviceScaleFacto
     };
     return route.fulfill({ json: fixtures[p] || {} });
   });
-  await page.addInitScript(({ host, handover, mediaDevices, savedDevices, outputFailure, inputFailure }) => {
+  await page.addInitScript(({ host, handover, mediaDevices, savedDevices, outputFailure, inputFailure, syntheticMic }) => {
     window.fixture = { sockets: [], streams: [], requests: [], pending: [], holdMedia: false, denyMedia: false };
     for (const [kind, id] of Object.entries(savedDevices || {})) localStorage.setItem('openamika-' + kind + 'Device', id);
     if (mediaDevices) {
@@ -96,12 +100,19 @@ async function open(t, viewport = { width: 1440, height: 900 }, deviceScaleFacto
       if (mediaDevices?.some(d => d.kind === 'audioinput' && d.deviceId === constraints.audio?.deviceId?.exact)) {
         actual = { ...constraints, audio: { ...constraints.audio } }; delete actual.audio.deviceId;
       }
-      const stream = await get(actual);
+      let stream;
+      if (syntheticMic && actual.audio) {
+        const audio = new AudioContext(), tone = audio.createOscillator(), out = audio.createMediaStreamDestination();
+        tone.connect(out); tone.start();
+        stream = actual.video ? await get({ video: actual.video }) : new MediaStream();
+        stream.addTrack(out.stream.getAudioTracks()[0]);
+      } else stream = await get(actual);
       fixture.streams.push(stream);
       return stream;
     };
   }, { host: !!options.host, handover: options.handover, mediaDevices: options.mediaDevices,
-    savedDevices: options.savedDevices, outputFailure: options.outputFailure, inputFailure: options.inputFailure });
+    savedDevices: options.savedDevices, outputFailure: options.outputFailure, inputFailure: options.inputFailure,
+    syntheticMic });
   await page.goto('http://localhost:53999/use?' + (options.pet ? 'pet=1' : 'kiosk=1'));
   await page.waitForFunction(({ ready, pending }) => window.OA && window.OpenAmikaAvatar &&
     (pending ? !!fixture.avatarOptions : ready ? Array.isArray(fixture.busyHistory) && fixture.busyHistory.length

@@ -27,7 +27,10 @@ saved devices while forwarding the upstream model-unlock header. Handoff checks 
 page cover a saved device that it cannot name, and where focus rests while she is out.
 
 HTTP APIs and dialog sockets are fixtures; camera and microphone streams use
-Chromium's synthetic devices. No server is started, and no running OpenAmika stack,
+Chromium's synthetic devices. On macOS the microphone is a WebAudio tone instead:
+there an audio capture never settles, because macOS attributes the microphone to
+the process that started the browser and waits for a prompt nobody can answer.
+The page still gets a live audio track from `getUserMedia`. No server is started, and no running OpenAmika stack,
 keys, licensed model downloads, or physical camera/microphone are needed. The native
 pet bridge and loaded-avatar callbacks are fixtures too. These checks do not verify
 the native WebView2 window, real voice output, model rendering, or phone camera hardware.
