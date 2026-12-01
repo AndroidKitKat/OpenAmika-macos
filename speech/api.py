@@ -43,6 +43,7 @@ from avatar_cache import asset_response, model_response, versioned_reference
 import pet_window
 
 from silero_vad import load_silero_vad
+from utils.device import resolve_device, describe as describe_device
 
 import sys
 logger = logging.getLogger("yumeha")
@@ -168,16 +169,22 @@ class Language(str, Enum):
     nospeech = "nospeech"
 
 
-DEVICE = os.getenv("YUMEHA_DEVICE", "cuda:0")
+_ASKED_DEVICE = os.getenv("YUMEHA_DEVICE", "auto")
+DEVICE = resolve_device(_ASKED_DEVICE, torch)
 MODEL_DIR = os.getenv(
     "YUMEHA_MODEL",
     os.path.join(os.path.dirname(__file__), "models"),
 )
 
-logger.info(f"Loading the speech recognition model (SenseVoiceSmall) from {MODEL_DIR} on {DEVICE} ...")
+logger.info(f"Loading the speech recognition model (SenseVoiceSmall) from {MODEL_DIR} on {DEVICE} "
+            f"(speech_device {_ASKED_DEVICE}) ...")
 load_start = time.time()
 m, kwargs = SenseVoiceSmall.from_pretrained(model=MODEL_DIR, device=DEVICE)
 m.eval()
+# The first call on a GPU builds its kernels (on a Mac, Metal compiles its shaders: seconds when its cache is cold):
+# one second of silence pays for that now instead of on her first heard sentence.
+m.inference(data_in=[torch.zeros(TARGET_FS)], language="auto", use_itn=True, ban_emo_unk=False, key=["warm-up"],
+            fs=TARGET_FS, **kwargs)
 load_elapsed = time.time() - load_start
 logger.info(f"Speech recognition model loaded in {load_elapsed:.2f}s")
 
@@ -317,9 +324,7 @@ async def health():
         "status": "ok",
         "app": APP_NAME,
         "model": MODEL_DIR,
-        "device": DEVICE,
-        "cuda_available": torch.cuda.is_available(),
-        "gpu_name": torch.cuda.get_device_name(0) if torch.cuda.is_available() else None,
+        **describe_device(DEVICE, torch),
     }
 
 

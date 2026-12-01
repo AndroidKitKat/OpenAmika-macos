@@ -50,10 +50,33 @@ DEFAULT_TAG = "bge-m3-d768"
 DEFAULT_DIMS = 768
 MAX_TEXTS = 256
 MAX_CHARS = 20000
+DEVICE_KINDS = ("cuda", "mps", "cpu")       # the order "auto" tries them in
+# Metal builds its kernels for each new input shape (100-500 ms each on an M1), so on mps a batch is padded to a
+# multiple of this many tokens: texts of a similar length share one shape. The padding is masked out of the vectors.
+PAD_TO_MULTIPLE = {"mps": 32}
 
 
 def log(message: str) -> None:
     print(time.strftime("%Y-%m-%d %H:%M:%S"), "[embed]", message, flush=True)
+
+
+def resolve_device(requested: str, torch) -> str:
+    """The device for `requested` (cuda, cuda:N, mps, cpu or auto): itself when this torch can run on it, else the
+    first of cuda, mps (Apple Silicon, Metal), cpu that it can ("auto" always asks for that one)."""
+    want = (requested or "auto").strip().lower()
+    kind = want.split(":")[0]
+    if kind not in (*DEVICE_KINDS, "auto") or (kind != "cuda" and ":" in want):
+        raise ValueError(f"unknown device {requested!r}: use cuda, cuda:N, mps, cpu or auto")
+    mps = getattr(torch.backends, "mps", None)
+    have = {"cuda": torch.cuda.is_available(), "mps": bool(mps is not None and mps.is_available()), "cpu": True}
+    if kind != "auto" and have[kind]:
+        return want
+    return next(k for k in DEVICE_KINDS if have[k])
+
+
+def resolve_dtype(dtype: str, device: str) -> str:
+    """fp16 and bf16 run on a GPU (CUDA or Metal); the CPU computes in fp32 (half precision there is slow)."""
+    return "fp32" if device == "cpu" else dtype
 
 
 def finish(vectors, dims: int):
@@ -92,6 +115,8 @@ class LocalEncoder:
         self.native = int(self.model.get_sentence_embedding_dimension() or 0)
         self.loaded_s = time.perf_counter() - t0
         self.lock = threading.Lock()
+        pad = PAD_TO_MULTIPLE.get(device.split(":")[0])
+        self.encode_kwargs = {"processing_kwargs": {"text": {"pad_to_multiple_of": pad}}} if pad else {}
         if self.native and self.native < dims:
             raise RuntimeError(f"{model_id} produces {self.native} dims, fewer than the configured {dims}")
         self.encode(["warm-up"], "query")
@@ -100,7 +125,7 @@ class LocalEncoder:
         with self.lock:
             with self.torch.inference_mode():
                 out = self.model.encode(list(texts), batch_size=32, convert_to_tensor=True,
-                                        normalize_embeddings=False, show_progress_bar=False)
+                                        normalize_embeddings=False, show_progress_bar=False, **self.encode_kwargs)
             raw = out.float().cpu().tolist()
         return finish(raw, self.dims)
 
@@ -188,10 +213,10 @@ def check(model_id: str) -> int:
             path = snapshot_download(model_id, local_files_only=True)
         except Exception as exc:
             # not an error: the first start downloads it (online once), later starts run offline
-            print(f"embed_server check: torch {torch.__version__} cuda={torch.cuda.is_available()}; "
+            print(f"embed_server check: torch {torch.__version__} device={resolve_device('auto', torch)}; "
                   f"{model_id} not cached yet ({type(exc).__name__}): the first start downloads it (~2.3 GB for bge-m3)")
             return 0
-    print(f"embed_server check: torch {torch.__version__} cuda={torch.cuda.is_available()} "
+    print(f"embed_server check: torch {torch.__version__} device={resolve_device('auto', torch)} "
           f"sentence-transformers {sentence_transformers.__version__} transformers {transformers.__version__}; "
           f"{model_id} cached at {path}")
     return 0
@@ -220,7 +245,8 @@ def main() -> int:
     ap.add_argument("--tag", default=DEFAULT_TAG, help="name recorded in the ledger / vector marker")
     ap.add_argument("--dims", type=int, default=DEFAULT_DIMS)
     ap.add_argument("--dtype", default="fp16", choices=["fp16", "bf16", "fp32"])
-    ap.add_argument("--device", default="cuda")
+    ap.add_argument("--device", default="auto", help="cuda, cuda:N, mps, cpu or auto (the first of them this torch "
+                                                     "can use); one it cannot use falls back the same way")
     ap.add_argument("--max-length", type=int, default=1024)
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8011)
@@ -236,8 +262,12 @@ def main() -> int:
         os.environ.setdefault("HF_HUB_OFFLINE", "1")
     else:
         log(f"{args.model} is not in the Hugging Face cache yet: downloading it once (about 2.3 GB for BAAI/bge-m3)")
-    log(f"loading {args.model} ({args.dtype}, {args.device}, dims {args.dims}, max_length {args.max_length})")
-    encoder = LocalEncoder(args.model, args.dims, args.dtype, args.device, args.max_length, args.tag)
+    import torch
+    device = resolve_device(args.device, torch)
+    dtype = resolve_dtype(args.dtype, device)
+    log(f"loading {args.model} ({dtype}, {device} for --device {args.device}, dims {args.dims}, "
+        f"max_length {args.max_length})")
+    encoder = LocalEncoder(args.model, args.dims, dtype, device, args.max_length, args.tag)
     log(f"loaded in {encoder.loaded_s:.1f}s; native dims {encoder.native}; max_seq_length {encoder.model.max_seq_length}")
     server = make_server(encoder, args.host, args.port)
     log(f"serving http://{args.host}:{args.port} (GET /health, POST /embed)")

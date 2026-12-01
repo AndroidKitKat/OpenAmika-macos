@@ -25,7 +25,6 @@ Launch (normally done by launch.py from the `vision` block in settings.json):
 from __future__ import annotations
 
 import argparse
-import gc
 import json
 import queue
 import threading
@@ -39,6 +38,23 @@ DEFAULT_PROMPT_ZH = (
     "请用一到两句简洁的话描述这张图片中的内容。"
     "请聚焦主要主体、其动作以及环境。只输出描述本身，不要开场白。"
 )
+
+DEVICE_KINDS = ("cuda", "mps", "cpu")       # the order "auto" tries them in
+
+
+def resolve_device(requested: str, torch) -> str:
+    """The device for `requested` (cuda, cuda:N, mps, cpu or auto): itself when this torch can run on it, else the
+    first of cuda, mps (Apple Silicon, Metal), cpu that it can ("auto" always asks for that one)."""
+    want = (requested or "auto").strip().lower()
+    kind = want.split(":")[0]
+    if kind not in (*DEVICE_KINDS, "auto") or (kind != "cuda" and ":" in want):
+        raise ValueError(f"unknown device {requested!r}: use cuda, cuda:N, mps, cpu or auto")
+    mps = getattr(torch.backends, "mps", None)
+    have = {"cuda": torch.cuda.is_available(), "mps": bool(mps is not None and mps.is_available()), "cpu": True}
+    if kind != "auto" and have[kind]:
+        return want
+    return next(k for k in DEVICE_KINDS if have[k])
+
 
 MODELS = {
     "qwen3-vl-4b": ("Qwen/Qwen3-VL-4B-Instruct", "qwen"),
@@ -54,7 +70,7 @@ MODELS = {
 # ---------------------------------------------------------------------------
 
 class SmallVLM:
-    def __init__(self, key: str, device: str = "cuda", max_tokens: int = 60):
+    def __init__(self, key: str, device: str, max_tokens: int = 60):
         self.key = key
         self.repo, self.family = MODELS[key]
         self.device = device
@@ -112,13 +128,6 @@ class SmallVLM:
             self._model = AutoModelForImageTextToText.from_pretrained(self.repo, dtype=torch.bfloat16)
         self._model = self._model.to(self.device)
         self._model.eval()
-
-    def unload(self):
-        import torch
-        self._model = self._processor = None
-        self._cached_prompt = self._cached_text = None
-        gc.collect()
-        torch.cuda.empty_cache()
 
     @property
     def is_loaded(self) -> bool:
@@ -380,7 +389,8 @@ def main():
                         help="max descriptions per second (GPU duty-cycle cap)")
     parser.add_argument("--change-threshold", type=float, default=5.0,
                         help="mean abs diff on a 64x48 gray signature; below = skip")
-    parser.add_argument("--device", default="cuda")
+    parser.add_argument("--device", default="auto", help="cuda, cuda:N, mps, cpu or auto (the first of them this "
+                                                         "torch can use); one it cannot use falls back the same way")
     parser.add_argument("--check", action="store_true", help="verify imports only")
     parser.add_argument("--download", action="store_true",
                         help="download the model into the Hugging Face cache and check that its processor loads, then exit")
@@ -404,8 +414,9 @@ def main():
     from fastapi.responses import JSONResponse
 
     state = State()
-    model = SmallVLM(args.model, device=args.device, max_tokens=args.max_tokens)
-    print(f"[vlm] loading {model.repo} …", flush=True)
+    import torch
+    model = SmallVLM(args.model, device=resolve_device(args.device, torch), max_tokens=args.max_tokens)
+    print(f"[vlm] loading {model.repo} on {model.device} (--device {args.device}) …", flush=True)
     t0 = time.time()
     model.load()
     print(f"[vlm] model ready in {time.time() - t0:.1f}s", flush=True)
@@ -428,6 +439,7 @@ def main():
             "ok": model.is_loaded,
             "status": "ok" if model.is_loaded else "loading",
             "model": args.model,
+            "device": model.device,
             "model_loaded": model.is_loaded,
             "running": state.running,
             "feed_connected": state.feed_connected,
