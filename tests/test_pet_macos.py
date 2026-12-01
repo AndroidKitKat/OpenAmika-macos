@@ -40,8 +40,10 @@ const report = (what) => fetch("/report", {method: "POST", body: JSON.stringify(
 const takeOver = async () => {
   const api = window.pywebview.api;
   const first = await api.handover(), again = await api.handover();
+  const devices = await navigator.mediaDevices.enumerateDevices();
   report({names: Object.keys(api).sort(), first, again, secure: window.isSecureContext,
-          media: !!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia)});
+          media: !!(navigator.mediaDevices && navigator.mediaDevices.getUserMedia),
+          named: devices.filter((device) => device.label).length});
   if (CLOSE) api.close();
 };
 if (window.pywebview && window.pywebview.api) takeOver(); else window.addEventListener("pywebviewready", takeOver);
@@ -115,6 +117,7 @@ class NativeWindowTests(unittest.TestCase):
         window = self.open("--power", "--voice-output")
         self.assertTrue(until(lambda: pw.running(self.name + pw.READY)), "her page asked for its hand-over")
         self.assertTrue(pw.running(self.name))
+        self.assertTrue(until(lambda: self.server.reports))  # sent after her page has listed the devices
         report = self.server.reports[0]
         self.assertEqual(report["names"], ["close", "full_page", "handover", "handover_done", "zoom"])
         self.assertEqual(report["first"], {"power": True, "mic": False, "voice_output": True})
@@ -153,8 +156,31 @@ class NativeWindowTests(unittest.TestCase):
         window = self.open(env={"AMIKA_PET_AUDIO": json.dumps({"mic": "", "speaker": ""})})
         self.assertTrue(until(lambda: self.server.reports))
         self.assertEqual(self.server.reports[0]["first"]["audio"], {"mic": "", "speaker": ""})
+        self.assertNotIn("audio_error", self.server.reports[0]["first"])   # the system default needs no names
         time.sleep(0.5)
         self.assertFalse(pw.running(self.name + pw.READY))  # no handover_done() yet: not ready
+        self.assertTrue(pw.close(self.name, wait=20)["ok"])
+        self.assertEqual(window.wait(20), 0)
+
+    def test_a_named_device_is_listed_by_name_or_the_handover_says_why_not(self):
+        """WebKit names no device until her page has captured once. A hand-over that names one makes her page capture
+        the microphone once first, so it can find the device by its label; when macOS does not let her (asked and not
+        answered within 15 s, as on a locked screen, or refused), the hand-over carries the reason and her page closes
+        the window. Which of the two happens depends on this Mac's microphone permission for OpenAmika."""
+        audio = {"mic": "MacBook Air Microphone", "speaker": ""}
+        window = self.open("--mic", env={"AMIKA_PET_AUDIO": json.dumps(audio)})
+        started = time.monotonic()
+        self.assertTrue(until(lambda: self.server.reports, seconds=40))
+        report = self.server.reports[0]
+        self.assertEqual(report["first"]["audio"], audio)
+        error = report["first"].get("audio_error")
+        if error is None:
+            self.assertGreater(report["named"], 0)             # every device by name: her page can match the label
+        else:
+            self.assertEqual(report["named"], 0)
+            self.assertIn("System Settings > Privacy & Security > Microphone", error)
+            self.assertLess(time.monotonic() - started, 25)     # within the gateway's 25 s wait for the hand-over
+        self.assertFalse(pw.running(self.name + pw.READY))
         self.assertTrue(pw.close(self.name, wait=20)["ok"])
         self.assertEqual(window.wait(20), 0)
 

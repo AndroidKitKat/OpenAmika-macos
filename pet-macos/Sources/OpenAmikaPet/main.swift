@@ -338,7 +338,7 @@ final class Pet: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUIDelegate
         }
         let args = body["args"] as? [Any] ?? []
         switch call {
-        case "handover": replyHandler(handover(), nil)
+        case "handover": handover { replyHandler($0, nil) }
         case "handover_done":
             handoverDone(error: args.first as? String)
             replyHandler(nil, nil)
@@ -362,13 +362,59 @@ final class Pet: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUIDelegate
 
     /// What the page that sent her here had on, once: a reload gets power and microphone off (the voice-output choice
     /// stays). The first call says her page is alive, unless an audio-device transfer waits for handover_done().
-    func handover() -> [String: Any] {
-        let state = handoverState
+    /// A transfer that names a microphone or a speaker first lets her page see the devices by name (revealDevices).
+    func handover(reply: @escaping ([String: Any]) -> Void) {
+        var state = handoverState
         var next: [String: Any] = ["power": false, "mic": false]
         if let voice = state["voice_output"] { next["voice_output"] = voice }
         handoverState = next
         if !needsAudio { signalReady() }
-        return state
+        let named = (state["audio"] as? [String: Any])?.values.contains { ($0 as? String)?.isEmpty == false } ?? false
+        guard named else { return reply(state) }
+        revealDevices { error in
+            if let error { state["audio_error"] = error }
+            reply(state)
+        }
+    }
+
+    /// WebKit hides device labels and ids from a page until it has captured once (enumerateDevices() then lists one
+    /// unnamed microphone and no speaker), so her page could not find the device the browser tab named. When they are
+    /// hidden, her page captures the microphone once and stops it at once (her own origin is granted it, below); then
+    /// every device is listed by name. macOS asks once whether OpenAmika may use the microphone: an answer that does
+    /// not come within revealSeconds, or a refusal, is the hand-over's error, and the browser tab keeps her.
+    static let revealSeconds = 15.0
+    static let revealScript = """
+    const devices = await navigator.mediaDevices.enumerateDevices();
+    if (devices.some((device) => device.label)) return "named";
+    const stream = await navigator.mediaDevices.getUserMedia({audio: true});
+    stream.getTracks().forEach((track) => track.stop());
+    return "captured";
+    """
+
+    func revealDevices(_ done: @escaping (String?) -> Void) {
+        var finished = false
+        let finish = { (error: String?) in
+            guard !finished else { return }
+            finished = true
+            done(error)
+        }
+        let unseen = "Her desktop window cannot see your audio devices by name until macOS lets OpenAmika use the "
+            + "microphone"
+        DispatchQueue.main.asyncAfter(deadline: .now() + Pet.revealSeconds) {
+            finish(unseen + ", and macOS did not answer within \(Int(Pet.revealSeconds)) s. Allow it in System "
+                   + "Settings > Privacy & Security > Microphone, then try again.")
+        }
+        webView.callAsyncJavaScript(Pet.revealScript, arguments: [:], in: nil, in: .page) { result in
+            switch result {
+            case .success: finish(nil)
+            case .failure(let error):
+                let reason = (error as NSError).userInfo["WKJavaScriptExceptionMessage"] as? String
+                    ?? error.localizedDescription
+                say("pet: the device list stays hidden: " + reason)
+                finish(unseen + " (\(reason)). Allow it in System Settings > Privacy & Security > Microphone, then "
+                       + "try again.")
+            }
+        }
     }
 
     func handoverDone(error: String?) {

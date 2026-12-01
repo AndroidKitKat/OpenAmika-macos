@@ -1118,7 +1118,14 @@ depends on it, and it adds no feature of its own: same page, same dialog socket,
   macOS asks *OpenAmika* (`org.openamika.pet`) for the microphone, not the terminal or service that started her
   (checked in `tccd`'s log: the request is attributed to `org.openamika.pet` and prompts for it). A plain Python
   host cannot do that: it has no bundle, WebKit hides `navigator.mediaDevices` from it, and macOS asks its parent.
-  The ad-hoc signature changes with every build, so macOS asks again after a rebuild. On macOS the Use page's
+  The ad-hoc signature changes with every build, so macOS asks again after a rebuild. **Named devices**: WebKit lists
+  no device by name until a page has captured once (before that, `enumerateDevices()` gives one unnamed microphone and
+  no speaker), so a hand-over whose `audio` names a microphone or a speaker first has her page capture the microphone
+  once and stop it at once (`revealDevices`, before `handover()` answers); every device is then listed with its label.
+  macOS's microphone question must be answered for that: a refusal, or no answer within 15 s (a locked screen), comes
+  back as `audio_error` ("… Allow it in System Settings > Privacy & Security > Microphone …"), and the browser tab
+  keeps her. Her voice plays through an `AudioContext`, and WebKit has no `AudioContext.setSinkId`, so a named
+  speaker is found but her voice still plays on the system output. On macOS the Use page's
   **Install and open** runs the build (`install()`, output in `logs/pet-install.log`), and "installed" means the app
   is built. Tests: `tests/test_pet_macos.py` opens the real app against a stand-in page (skipped where it is not
   built); `tests/test_pet_button.py` runs the gateway's side against a stand-in that holds the flags the same way. To check the page without opening a window on someone's screen, load
