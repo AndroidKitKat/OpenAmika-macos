@@ -12,8 +12,12 @@ than PyTorch's MPS at every one of its shapes, and Core ML on the Neural Engine 
 so this uses the GPU (ComputeUnit.CPU_AND_GPU).
 
 install() converts the loaded voice's generator once (a few seconds) into cache_dir, keyed by the voice's weights
-file, and puts a forward in its place that calls the Core ML model. Inputs it was not built for (a batch of more
-than one, no speaker conditioning, more than MAX_FRAMES frames) go to upstream's generator as before.
+file, and puts a forward in its place that calls the Core ML model. An input of more than MAX_FRAMES frames (a turn
+of over 30 s) runs in overlapping windows (windowed: 128-134 dB above the difference to one pass, in fp32), so it
+stays on the GPU: on the CPU, where upstream's torch modules run on Apple Silicon, the generator is 2.5 times slower.
+Upstream's generator itself is needed only for inputs TTS.run never makes for these voices (a batch of more than one,
+no speaker conditioning, under MIN_FRAMES frames), so its weights (258 MB with weight norm's computed copies) are let
+go and read back from the voice's file the first time such an input comes.
 """
 from __future__ import annotations
 
@@ -29,6 +33,7 @@ import numpy as np
 import coremltools as ct
 
 MIN_FRAMES, MAX_FRAMES = 16, 1500    # 50 frames per second: up to 30 s of audio in one call
+CONTEXT = 64                         # frames of context on each side of a window over longer inputs (windowed)
 
 
 def install(vits_model: Any, cache_dir: Path, weights: Path) -> str:
@@ -83,11 +88,51 @@ def install(vits_model: Any, cache_dir: Path, weights: Path) -> str:
     out = model.get_spec().description.output[0].name
     torch_forward = dec.forward
 
+    def run(x: np.ndarray, g: np.ndarray) -> np.ndarray:
+        return np.asarray(model.predict({"x": x, "g": g})[out], dtype=np.float32)
+
+    # upstream's generator weights (129 MB in fp32) are needed only for inputs the Core ML model does not take, which
+    # TTS.run never makes for a voice with speaker conditioning: they are let go and read back from the file if asked
+    device = next(dec.parameters()).device
+    dec.to("meta")
+    for m in dec.modules():      # weight norm's computed weights (plain attributes, another 129 MB): its hook redoes them
+        if hasattr(m, "weight_g") and isinstance(m.__dict__.get("weight"), torch.Tensor):
+            del m.weight
+
+    def torch_generator(x, g):
+        if next(dec.parameters()).is_meta:
+            from process_ckpt import load_sovits_new           # upstream's reader (it knows the version marker)
+            state = {k[4:]: v for k, v in load_sovits_new(str(weights))["weight"].items() if k.startswith("dec.")}
+            dec.to_empty(device=device)
+            dec.load_state_dict(state)
+            dec.to(x.dtype)
+        return torch_forward(x, g=g)
+
     def forward(x, g=None):
-        if g is None or x.shape[0] != 1 or not (MIN_FRAMES <= x.shape[2] <= MAX_FRAMES):
-            return torch_forward(x, g=g)
-        y = model.predict({"x": x.detach().float().cpu().numpy(), "g": g.detach().float().cpu().numpy()})[out]
-        return torch.from_numpy(np.asarray(y, dtype=np.float32)).to(device=x.device, dtype=x.dtype)
+        if g is None or x.shape[0] != 1 or x.shape[2] < MIN_FRAMES:
+            return torch_generator(x, g)
+        xs, gs = x.detach().float().cpu().numpy(), g.detach().float().cpu().numpy()
+        y = run(xs, gs) if xs.shape[2] <= MAX_FRAMES else windowed(run, xs, gs)
+        return torch.from_numpy(y).to(device=x.device, dtype=x.dtype)
 
     dec.forward = forward                      # nn.Module.__call__ looks forward up on the instance
     return f"coreml {ct.__version__} ({how})"
+
+
+def windowed(run: Any, x: np.ndarray, g: np.ndarray, size: int = MAX_FRAMES, context: int = CONTEXT) -> np.ndarray:
+    """The generator over more than ``size`` frames: windows of at most ``size`` frames, each with ``context`` frames of
+    its neighbours on both sides, of which only the middle part is kept. The generator is convolutional, so with
+    enough context a window's middle is what one pass over the whole input gives there."""
+    n = x.shape[2]
+    step = size - 2 * context
+    parts, hop = [], None
+    for start in range(0, n, step):
+        stop = min(n, start + step)
+        lo, hi = max(0, start - context), min(n, stop + context)
+        if hi - lo < MIN_FRAMES:
+            lo = max(0, hi - MIN_FRAMES)
+        y = run(np.ascontiguousarray(x[:, :, lo:hi]), g)
+        hop = hop or y.shape[-1] // (hi - lo)       # output samples per frame
+        parts.append(y[..., (start - lo) * hop:(stop - lo) * hop])
+    return np.concatenate(parts, axis=-1)
+
