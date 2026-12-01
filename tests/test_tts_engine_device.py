@@ -55,3 +55,23 @@ def test_the_device_option_is_checked_when_the_server_starts(capsys):
     with pytest.raises(SystemExit):
         engine.parse_args(["--device", "gpu"])
     assert "--device must be auto, cuda, cuda:N, mps or cpu" in capsys.readouterr().err
+
+
+def test_the_gpt_loop_runs_on_mlx_only_on_apple_gpus_unless_asked():
+    assert engine.gpt_runtime("auto", "mps") == "mlx"
+    for dev in ("cuda", "cuda:1", "cpu"):
+        assert engine.gpt_runtime("auto", dev) == "torch"            # Windows and Linux keep upstream's loop
+    assert engine.gpt_runtime("torch", "mps") == "torch" and engine.gpt_runtime("mlx", "cpu") == "mlx"
+    assert engine.parse_args([]).gpt_runtime == "auto"
+    with pytest.raises(SystemExit):
+        engine.parse_args(["--gpt-runtime", "coreml"])
+
+
+def test_mlx_is_installed_on_apple_silicon_only():
+    from packaging.requirements import Requirement
+    lines = (ROOT / "vendor" / "tts-engine" / "requirements-tts.txt").read_text(encoding="utf-8").splitlines()
+    req = Requirement(next(ln for ln in lines if ln.startswith("mlx")).split("#")[0].strip())
+    machines = {("win32", "AMD64"): False, ("linux", "x86_64"): False, ("linux", "aarch64"): False,
+                ("darwin", "x86_64"): False, ("darwin", "arm64"): True}
+    for (plat, machine), wanted in machines.items():
+        assert req.marker.evaluate({"sys_platform": plat, "platform_machine": machine}) is wanted, (plat, machine)

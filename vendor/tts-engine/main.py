@@ -159,6 +159,9 @@ DROPOUT_MIN_UNITS = 6.0              # shorter texts: the estimate is too rough,
 SILENT_TAKE_S = 0.2
 SEED_SPAN = 2 ** 32                  # upstream also seeds numpy, which takes 0 .. 2**32 - 1
 DEVICE_RE = re.compile(r"auto|cpu|mps|cuda(?::\d+)?")
+# The GPT loop on Apple Silicon: upstream's loop on MPS takes ~23-26 ms per decode step at batch 2 on an M1, its MLX
+# port (mlx_t2s.py) ~12-13 ms with the same tokens (greedy decoding gives identical ones), so auto takes MLX there.
+GPT_RUNTIMES = ("auto", "torch", "mlx")
 
 
 # ----------------------------------------------------------------------------- CLI
@@ -206,6 +209,9 @@ def parse_args(argv: Optional[list[str]] = None) -> argparse.Namespace:
     ap.add_argument("--dropout-retries", type=int, default=2,
                     help="at most this many extra takes of a run that came out too short (default: 2)")
     ap.add_argument("--no-cuda-graph", action="store_true", help="disable upstream's CUDA-graph AR acceleration")
+    ap.add_argument("--gpt-runtime", default="auto", choices=GPT_RUNTIMES,
+                    help="what runs the GPT (text-to-semantic) loop: auto (MLX on the mps device, else torch), torch "
+                         "(upstream's loop) or mlx (mlx_t2s.py, Apple Silicon)")
     ap.add_argument("--no-warmup", action="store_true")
     ap.add_argument("--cors", action="store_true", help="allow browser pages from any origin (local testing)")
     ap.add_argument("--verbose", action="store_true", help="show upstream GPT-SoVITS console output")
@@ -591,6 +597,22 @@ def accel_options(device: str, no_cuda_graph: bool) -> dict[str, bool]:
     for, so its plain loop runs without upstream probing for it on every request."""
     cuda = device.startswith("cuda")
     return {"use_cuda_graph": cuda and not no_cuda_graph, "use_flash_attention": cuda}
+
+
+def gpt_runtime(want: str, device: str) -> str:
+    """"mlx" or "torch" for --gpt-runtime ``want`` on ``device``: auto takes MLX on the mps device only."""
+    return "mlx" if want == "mlx" or (want == "auto" and device == "mps") else "torch"
+
+
+def install_mlx_gpt(model: Any) -> str:
+    """Replace upstream's batched GPT loop on this decoder instance with its MLX port (TTS.run() looks the method up
+    on the instance). Returns a note for /api/health."""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("mlx_t2s", ENGINE_DIR / "mlx_t2s.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)                     # imports mlx: ImportError where it is not installed
+    model.infer_panel_batch_infer = mod.MLXDecoder(model).infer_panel_batch_infer
+    return f"mlx {mod.mx.__version__}"
 
 
 def apple_chip() -> str:
@@ -1069,6 +1091,7 @@ class VoiceEngine:
                 LOG.error("loading %s failed:\n%s", sp.id, q.tail())
                 raise
         self.model_version = str(self.tts.configs.version)
+        self._install_gpt_runtime()
         self.tts.empty_cache = self._empty_cache
         self.tts.audio_postprocess = self._audio_postprocess
         if "Pro" in version and not getattr(self.tts, "is_v2pro", False):
@@ -1077,6 +1100,20 @@ class VoiceEngine:
         self._prompts.clear()
         self._refs.clear()
         LOG.info("loaded speaker %s in %.1f s (%s)", sp.id, time.perf_counter() - t0, self.model_version)
+
+    def _install_gpt_runtime(self) -> None:
+        """After every GPT weight load (a speaker switch makes a new decoder): MLX's loop where gpt_runtime says so.
+        Asked for by auto and not installable, upstream's loop stays, with the reason in the log and /api/health."""
+        if gpt_runtime(self.args.gpt_runtime, self.device) == "torch":
+            self.notes["gpt_runtime"] = "torch"
+            return
+        try:
+            self.notes["gpt_runtime"] = install_mlx_gpt(self.tts.t2s_model.model)
+        except Exception as e:  # noqa: BLE001
+            if self.args.gpt_runtime == "mlx":
+                raise
+            LOG.warning("MLX is not usable here (%s: %s); the GPT stage runs on torch", type(e).__name__, e)
+            self.notes["gpt_runtime"] = f"torch (mlx unavailable: {type(e).__name__})"
 
     def _audio_postprocess(self, audio, sr, batch_index_list=None, speed_factor=1.0, split_bucket=True,
                            fragment_interval=0.3, super_sampling=False):

@@ -21,8 +21,8 @@ Python 3.11 can run the script, for example `py -3.11 scripts\setup_tts.py`.)
 Then start OpenAmika (double-click `Start_OpenAmika.bat`, or `.\Start_OpenAmika.bat` in PowerShell);
 `<brain python> launch.py --check` shows the **TTS (voice)** row.
 
-**Linux and macOS are untested.** The script has Linux (NVIDIA GPU or `--cpu`) and Apple Silicon (CPU torch
-with MPS) paths, but neither has been run yet; see [Platforms](#platforms).
+**Linux is untested.** The script has a Linux path (NVIDIA GPU or `--cpu`) that has not been run yet. Apple Silicon
+runs on Apple's GPU: PyTorch on MPS, and the GPT stage on MLX; see [Platforms](#platforms).
 
 Needs Python 3.11 or 3.12 (3.11 is the tested one: the script takes the first 3.11 it finds, itself,
 `py -3.11` or `python3.11`, and falls back to 3.12; 3.10 and 3.13 cannot install the pinned packages; the brain
@@ -129,8 +129,9 @@ vendor/tts-engine/.venv/bin/python vendor/tts-engine/main.py --port 8002        
 | flag | default | |
 |---|---|---|
 | `--port` / `--host` | `8002` / `127.0.0.1` | bind address |
-| `--device` | `auto` | `cuda` (or `cuda:N`) when available, then Apple `mps`, then `cpu` |
-| `--half` / `--no-half` | fp16 on CUDA | |
+| `--device` | `auto` | `cuda` (or `cuda:N`) when available, then Apple `mps`, then `cpu`; a device that is not there falls back along that order |
+| `--half` / `--no-half` | fp16 on CUDA | CUDA only: on MPS upstream's v2Pro speaker-verification features fail in fp16, so it is refused there with a warning |
+| `--gpt-runtime` | `auto` | what runs the GPT stage: `mlx` (`mlx_t2s.py`, Apple Silicon) on the `mps` device, upstream's `torch` loop elsewhere; or either one by name |
 | `--character` | first folder in `Speakers/` | speaker loaded at start; requests for another speaker switch to it |
 | `--ref-max-s` | `15` | longest reference clip used whole, with its transcript (upstream's own limit is 10 s; see below) |
 | `--text-split` | `sentence` | `sentence`: every sentence of a run is its own GPT fragment (see [How it uses upstream](#how-it-uses-upstream)); or one of upstream's split methods for the whole run: `cut0` none, `cut1` every 4 phrases, `cut5` every punctuation mark |
@@ -324,13 +325,45 @@ sentences (median 10.2 s of audio) in 0.75 s median, 90 % within 0.98 s; 84 s of
 first use of an emotion tag +0.1-0.4 s once; VRAM ~2.2 GB idle; `--device cpu` on that machine spoke 3.5 s of
 audio in about 1.8 s.
 
+**On an Apple M1 16 GB (macOS 27, fp32)**, measured on 2026-12-01 with GPT-SoVITS's own base weights (v2ProPlus
+SoVITS, the v2 GPT) and a synthesized 4.8 s Japanese reference, since her voice was not installed; three lines
+(Japanese, English, Chinese; 3.8-5.3 s of audio), the dropout guard off, the device synchronized around each line,
+runs of each side alternating, 18 lines per side; other models were loading on the same machine (load average 2-4):
+
+| | MPS + MLX GPT (default) | MPS, torch GPT | CPU |
+|---|---|---|---|
+| real-time factor, median [range] | 0.43 [0.39-0.48] | 0.58 [0.52-0.67] | 0.88 [0.78-1.20] |
+| GPT stage per line | 0.97 s [0.83-1.07] | 1.94 s [1.84-2.04] | 2.51 s [1.93-3.00] |
+| SoVITS stage per line | 0.67 s | 0.74 s | 1.36 s |
+| start-up to `/ping ok` | 7 s models + 13 s warm-up | 9 s + 36-49 s | |
+| memory | 4.2 GB on the GPU | 4.0 GB | 6.0 GB resident |
+
+The MPS and CPU columns of the GPT row come from two sessions (MPS torch was 2.48 s in the session with CPU, 1.94 s
+in the one with MLX); within each session the sides alternated. Upstream's own split under-reports SoVITS on MPS
+(its timestamp is taken while the decoder's work is still queued on the GPU); the SoVITS row is the wall time
+minus the other stages. The GPT stage is bound by the cost of each decode step, not by arithmetic: ~39 ms per step
+at batch 3 on both MPS and the CPU, ~12-13 ms per step on MLX (batch 2, on the same captured input).
+
 Each request logs its split (`ref + text + gpt + sovits` seconds); the GPT (text-to-semantic) stage
 dominates.
 
 ## Platforms
 
 Tested: Windows 11 with Python 3.11 and the CUDA 12.8 driver on an RTX 5080 16 GB (this build, Amika's voice) and
-an RTX 5070 12 GB (the OpenSakura server, also with `--device cpu`).
+an RTX 5070 12 GB (the OpenSakura server, also with `--device cpu`); macOS 27 on an Apple M1 16 GB with Python 3.11
+(install, start-up, `/ping`, synthesis on `mps` and `cpu`, with GPT-SoVITS's base weights; Amika's voice itself not
+yet).
+
+- **macOS on Apple Silicon**: PyPI's torch build (CPU and MPS; `--cpu` does not change it, the server's
+  `--device cpu` keeps it off the GPU), every pin from a cp311 macOS arm64 wheel, Homebrew's ffmpeg for Opus. The
+  server runs in fp32 on `mps`; nothing falls back to the CPU (every stage runs with `PYTORCH_ENABLE_MPS_FALLBACK=0`,
+  with the same takes). The GPT stage runs on MLX (`mlx_t2s.py`, `mlx==0.32.5`, installed on macOS arm64 only): a
+  port of upstream's batched GPT loop that gives the same tokens as upstream's under greedy decoding, and sampled
+  takes whose length and average spectrum fall within the spread of upstream's own takes. G2PW stays on
+  onnxruntime's CPU provider: its Core ML provider was slower on an M1 (107-200 ms per call against 80 ms, plus
+  5-10 s to compile at start-up). It needs macOS 14 or newer (onnxruntime 1.31.0 has a single macOS wheel,
+  `macosx_14_0_arm64`) and a native arm64 Python: an x86_64 Python under Rosetta gets x86_64 wheels, which do not
+  exist for these packages, and the script says so. Intel Macs have no torch 2.9 wheels.
 
 Untested:
 
@@ -339,13 +372,8 @@ Untested:
   (Ubuntu 20.04+, Debian 10+, RHEL / Rocky 8+): torch 2.9.1, onnxruntime 1.31.0 and soundfile 0.14.0 ship
   `manylinux_2_28` wheels only, onnxruntime has no source package, and on an older system pip would try to
   build pyopenjtalk-plus from source (cmake + a C++ compiler). The script stops with that reason first.
-- **macOS**: Apple Silicon gets the PyPI torch build (CPU, and `--device mps` for the GPU) and needs
-  `brew install ffmpeg` for Opus; none of it has been run yet. It needs macOS 14 or newer (onnxruntime 1.31.0
-  has a single macOS wheel, `macosx_14_0_arm64`, and no source package) and a native arm64 Python: an x86_64
-  Python running under Rosetta gets x86_64 wheels, which do not exist for these packages, and the script says
-  so. Intel Macs have no torch 2.9 wheels.
 
-The pins in `requirements-tts.txt` were resolved and tested on Windows only (numpy 1.26.4, transformers 4.57.6,
+The pins in `requirements-tts.txt` were resolved and tested on Windows and macOS arm64 only (numpy 1.26.4, transformers 4.57.6,
 onnxruntime 1.31.0, ...). Upstream needs numpy < 2. If pip cannot resolve the set on Linux, the first thing to try
 is relaxing a pin to upstream's own range (noted next to each pin).
 
