@@ -587,11 +587,35 @@ def autostart_config(scfg: dict):
 _OPENAMIKA = Path(__file__).resolve().parent.parent
 
 
+def local_app_data() -> str:
+    """%LOCALAPPDATA%; where it is not set (macOS), this platform's per-user application folder (launch.py PosixHost)."""
+    if os.environ.get("LOCALAPPDATA") or os.name == "nt":
+        return os.environ.get("LOCALAPPDATA") or ""
+    if sys.platform == "darwin":
+        return str(Path.home() / "Library" / "Application Support")
+    return os.environ.get("XDG_DATA_HOME") or str(Path.home() / ".local" / "share")
+
+
+def expand_vars(text: str) -> str:
+    """Environment variables in an autostart entry, by launch.py's rule: on Windows os.path.expandvars; elsewhere
+    $NAME too, and the %NAME% that config/tools.json is written with on Windows (an unset %LOCALAPPDATA% is
+    local_app_data())."""
+    if os.name == "nt":
+        return os.path.expandvars(text)
+
+    def windows_style(match):
+        name = match.group(1)
+        if name in os.environ:
+            return os.environ[name]
+        return local_app_data() if name.upper() == "LOCALAPPDATA" else match.group(0)
+    return os.path.expandvars(re.sub(r"%([A-Za-z_][A-Za-z0-9_]*)%", windows_style, text))
+
+
 def launch_path(value: str, command: bool = False) -> str:
     """An autostart path as it is run, by the same rule as launch.py's launch_path (the launcher starts the agents
     first, the brain restarts them): %VARIABLES% expanded (%LOCALAPPDATA%\\hermes\\bin\\hermes.exe), a relative path
     taken from the OpenAmika folder. A bare command name (`hermes`) is left to the PATH."""
-    text = os.path.expandvars(str(value).strip())
+    text = expand_vars(str(value).strip())
     if command and not ("/" in text or "\\" in text):
         return text
     if Path(text).is_absolute() or re.match(r"^[A-Za-z]:[\\/]", text) or text.startswith(("\\\\", "//")):
@@ -636,7 +660,7 @@ def start_agent(name: str, scfg: dict, *, force: bool = False):
             return rec                                  # still coming up
         if rec["attempts"] >= _AUTOSTART_MAX_ATTEMPTS or now - float(rec.get("last") or 0) < _AUTOSTART_MIN_GAP:
             return None
-    cmd = [launch_path(cfg["command"], command=True), *(os.path.expandvars(a) for a in cfg["args"])]
+    cmd = [launch_path(cfg["command"], command=True), *(expand_vars(a) for a in cfg["args"])]
     rec.update({"attempts": rec["attempts"] + 1, "last": now, "started_at": now, "cmd": " ".join(cmd), "error": None})
     try:
         log = open(_agent_log_path(name), "ab")
