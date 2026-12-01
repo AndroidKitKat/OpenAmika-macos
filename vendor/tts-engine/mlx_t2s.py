@@ -7,19 +7,23 @@
 Upstream's batched GPT loop (Text2SemanticDecoder.infer_panel_batch_infer, the one TTS.run() uses with
 parallel_infer) takes one decode step per semantic token. On PyTorch's MPS backend each step costs about the same as
 on the CPU (~39 ms for 24 layers at batch 3 on an M1): the step is bound by the cost of launching its small kernels,
-not by arithmetic. MLX builds the step as one lazy graph and evaluates it once, so a step costs a fraction of that.
+not by arithmetic. Here a decode step is one compiled MLX graph over key/value caches of a fixed size, so it is
+built once and then only run.
 
 MLXDecoder.infer_panel_batch_infer is a drop-in for upstream's method: the same arguments, the same results (a list
 of token tensors that start with the prompt's tokens, and the step at which each sequence ended), the same rules
-(at least 11 tokens before EOS, a sequence stops at a sampled or a greedy EOS, finished sequences leave the batch,
-upstream's early stop), and the same sampling (repetition penalty over every token so far, top-p, temperature,
-top-k, then one draw by the exponential race). The text side (phoneme and BERT embeddings, positions, left padding)
-is computed by upstream's own torch modules once per run, so the decoder starts from exactly upstream's input.
-Random draws come from MLX, seeded from torch's generator, so a fixed --seed still gives the same take each time.
+(at least 11 tokens before EOS, a sequence stops at a sampled EOS or when the most likely token is EOS, upstream's
+early stop), and the same sampling (repetition penalty over every token so far, top-p, temperature, top-k, then one
+draw by the exponential race). A finished sequence stays in the batch until the run ends, its tokens no longer
+read, so the step keeps its shape (upstream drops it to save work; at these batch sizes the step costs the same).
+The text side (phoneme and BERT embeddings, positions, left padding) is computed by upstream's own torch modules
+once per run, so the decoder starts from exactly upstream's input. Random draws come from MLX, seeded from torch's
+generator, so a fixed --seed still gives the same take each time.
 """
 from __future__ import annotations
 
 import math
+from functools import partial
 from typing import Any
 
 import numpy as np
@@ -28,10 +32,8 @@ import mlx.core as mx
 
 MIN_TOKENS = 11          # upstream: no EOS before 11 tokens (0.4 s)
 MAX_STEPS = 1500         # upstream's hard limit per run
-# The key/value caches grow by one token per step, so every step frees buffers of a size the next one never asks for
-# again. Left alone, MLX keeps them for reuse: 1.7 GB after one 61-step run at batch 2. Its buffer cache is capped
-# and emptied after each run instead (memory is shared with the CPU and the other models on the machine).
-CACHE_LIMIT = 64 << 20
+CHUNK = 256              # the key/value caches grow by this many positions at a time (one compiled step per size)
+CACHE_LIMIT = 64 << 20   # MLX's buffer cache: capped, and emptied after each run (memory is shared with the CPU)
 
 
 class MLXDecoder:
@@ -41,6 +43,7 @@ class MLXDecoder:
         import torch
         self.model = model                       # upstream's decoder: its text side runs as it is
         self.eos = int(model.EOS)
+        self.vocab = int(model.vocab_size)
         self.heads = int(model.num_head)
         self.dim = int(model.model_dim)
         sd = {k: v.detach().to(device="cpu", dtype=torch.float32).numpy() for k, v in model.state_dict().items()}
@@ -69,39 +72,42 @@ class MLXDecoder:
         self.scale = 1.0 / math.sqrt(self.dim // self.heads)
         mx.eval(self.layers, self.audio_emb, self.predict_w, self.audio_pe)
         mx.set_cache_limit(CACHE_LIMIT)
+        self._step = partial(mx.compile, inputs=[mx.random.state], outputs=[mx.random.state])(self._decode_step)
 
     # ---- the transformer ----
-    def _block(self, L: dict, x: mx.array, k_cache, v_cache, mask: mx.array):
+    def _attend(self, L: dict, x: mx.array):
         b, t, _ = x.shape
-        qkv = x @ L["qkv_w"] + L["qkv_b"]
-        q, k, v = mx.split(qkv, 3, axis=-1)
-        q, k, v = (a.reshape(b, t, self.heads, -1).transpose(0, 2, 1, 3) for a in (q, k, v))
-        if k_cache is not None:
-            k = mx.concatenate([k_cache, k], axis=2)
-            v = mx.concatenate([v_cache, v], axis=2)
-        attn = mx.fast.scaled_dot_product_attention(q, k, v, scale=self.scale, mask=mask)
-        attn = attn.transpose(0, 2, 1, 3).reshape(b, t, self.dim)
-        x = x + attn @ L["out_w"] + L["out_b"]
+        q, k, v = mx.split(x @ L["qkv_w"] + L["qkv_b"], 3, axis=-1)
+        return (a.reshape(b, t, self.heads, -1).transpose(0, 2, 1, 3) for a in (q, k, v))
+
+    def _finish(self, L: dict, x: mx.array, attn: mx.array) -> mx.array:
+        b, _, t, _ = attn.shape
+        x = x + attn.transpose(0, 2, 1, 3).reshape(b, t, self.dim) @ L["out_w"] + L["out_b"]
         x = mx.fast.layer_norm(x, L["n1_w"], L["n1_b"], L["n1_eps"])
         x = x + mx.maximum(x @ L["w1"] + L["b1"], 0) @ L["w2"] + L["b2"]
-        x = mx.fast.layer_norm(x, L["n2_w"], L["n2_b"], L["n2_eps"])
-        return x, k, v
+        return mx.fast.layer_norm(x, L["n2_w"], L["n2_b"], L["n2_eps"])
 
-    def _forward(self, x: mx.array, caches: list, mask: mx.array) -> tuple[mx.array, list]:
-        new = []
-        for L, (k, v) in zip(self.layers, caches):
-            x, k, v = self._block(L, x, k, v, mask)
-            new.append((k, v))
-        return x[:, -1] @ self.predict_w, new
+    def _prompt_pass(self, x: mx.array, mask: mx.array) -> tuple[mx.array, list, list]:
+        ks, vs = [], []
+        for L in self.layers:
+            q, k, v = self._attend(L, x)
+            x = self._finish(L, x, mx.fast.scaled_dot_product_attention(q, k, v, scale=self.scale, mask=mask))
+            ks.append(k)
+            vs.append(v)
+        return x[:, -1] @ self.predict_w, ks, vs
 
     # ---- sampling, as upstream's AR.models.utils.logits_to_probs + multinomial_sample_one_no_sync ----
-    @staticmethod
-    def _sample(logits: mx.array, previous: mx.array, top_k, top_p, temperature: float,
-                repetition_penalty: float) -> mx.array:
+    def _sample(self, logits: mx.array, seen: mx.array, eos_ok: mx.array, top_k: int, top_p: float,
+                temperature: float, repetition_penalty: float) -> tuple[mx.array, mx.array]:
+        """(sampled token, most likely token) per row. ``seen`` marks every token a row has so far (upstream gathers
+        and scatters over that list: the same thing). Upstream penalizes its logits in place, so its check for a
+        most likely EOS sees the penalized ones; so does this one. Before MIN_TOKENS upstream cuts EOS's column off;
+        here it is -inf, which leaves the softmax, top-k and argmax over the other tokens the same."""
+        logits = mx.where(eos_ok | (mx.arange(self.vocab) != self.eos), logits, -mx.inf)
         if repetition_penalty != 1.0:
-            score = mx.take_along_axis(logits, previous, axis=1)
-            score = mx.where(score < 0, score * repetition_penalty, score / repetition_penalty)
-            logits = mx.put_along_axis(logits, previous, score, axis=1)
+            logits = mx.where(seen, mx.where(logits < 0, logits * repetition_penalty, logits / repetition_penalty),
+                              logits)
+        greedy = mx.argmax(logits, axis=-1)
         if top_p is not None and top_p < 1.0:
             order = mx.argsort(-logits, axis=-1)
             cum = mx.cumsum(mx.softmax(mx.take_along_axis(logits, order, axis=-1), axis=-1), axis=-1)
@@ -116,7 +122,27 @@ class MLXDecoder:
             logits = mx.where(logits < pivot, -mx.inf, logits)
         probs = mx.softmax(logits, axis=-1)
         q = -mx.log(mx.random.uniform(shape=probs.shape))          # Exp(1), as torch's exponential_(1)
-        return mx.argmax(probs / q, axis=-1)
+        return mx.argmax(probs / q, axis=-1), greedy
+
+    def _decode_step(self, tok, cpos, pe, ks, vs, pad, seen, eos_ok, top_k, top_p, temperature, repetition_penalty):
+        """One token for every row: embed ``tok`` at its position, write its keys and values at cache position
+        ``cpos``, attend to every filled position but x's left padding, sample. Compiled once per cache size."""
+        x = (self.audio_emb[tok] * self.audio_x_scale + self.audio_alpha * self.audio_pe[pe])[:, None, :]
+        cap = ks[0].shape[2]
+        visible = (mx.arange(cap)[None, :] <= cpos) & ~pad
+        mask = mx.where(visible, 0.0, -mx.inf)[:, None, None, :]
+        out_k, out_v = [], []
+        for L, K, V in zip(self.layers, ks, vs):
+            q, k, v = self._attend(L, x)
+            K = mx.slice_update(K, k, cpos.reshape(1), axes=(2,))
+            V = mx.slice_update(V, v, cpos.reshape(1), axes=(2,))
+            x = self._finish(L, x, mx.fast.scaled_dot_product_attention(q, K, V, scale=self.scale, mask=mask))
+            out_k.append(K)
+            out_v.append(V)
+        sample, greedy = self._sample(x[:, -1] @ self.predict_w, seen, eos_ok, top_k, top_p, temperature,
+                                      repetition_penalty)
+        seen = seen | (mx.arange(self.vocab)[None, :] == sample[:, None])
+        return sample, greedy, out_k, out_v, seen
 
     # ---- upstream's infer_panel_batch_infer ----
     def infer_panel_batch_infer(self, x, x_lens, prompts, bert_feature, top_k: int = -100, top_p: int = 100,
@@ -141,68 +167,53 @@ class MLXDecoder:
             y_pos = m.ar_audio_position(m.ar_audio_embedding(prompts))
             xy = torch.concat([xs, y_pos], dim=1).float().cpu().numpy()
         lens = [int(v) for v in x_lens.tolist()]
-        bsz, prefix_len = prompts.shape[0], prompts.shape[1]
+        prompt_np = prompts.cpu().numpy().astype(np.int32)
+        bsz, prefix_len = prompt_np.shape
         x_len, src = xs.shape[1], xs.shape[1] + prefix_len
         mx.random.seed(int(torch.randint(0, 2**31 - 1, (1,)).item()))   # follows upstream's set_seed(seed)
+        sampling = (top_k, top_p, temperature, repetition_penalty)
 
-        # prompt-pass mask, True = masked: x rows see x; y rows see x and earlier y; nobody sees left padding of x
+        # prompt pass, True = masked: x rows see x; y rows see x and earlier y; nobody sees left padding of x
         pad = np.zeros((bsz, src), dtype=bool)
         for i, n in enumerate(lens):
             pad[i, : max_len - n] = True
         causal = np.zeros((src, src), dtype=bool)
         causal[:x_len, x_len:] = True
         causal[x_len:, x_len:] = np.triu(np.ones((prefix_len, prefix_len), dtype=bool), 1)
-        masked = causal[None] | pad[:, None, :]
-        mask = mx.array(np.where(masked, -np.inf, 0.0).astype(np.float32))[:, None]       # (B, 1, S, S)
-        row_mask = np.where(pad, -np.inf, 0.0).astype(np.float32)                         # decode steps: (B, S)
+        mask = mx.array(np.where(causal[None] | pad[:, None, :], -np.inf, 0.0).astype(np.float32))[:, None]
+        logits, ks, vs = self._prompt_pass(mx.array(xy), mask)
+        seen = mx.put_along_axis(mx.zeros((bsz, self.vocab), dtype=mx.bool_), mx.array(prompt_np),
+                                 mx.array(True), axis=1)
+        sample, greedy = self._sample(logits, seen, mx.array(False), *sampling)
+        seen = seen | (mx.arange(self.vocab)[None, :] == sample[:, None])
 
-        y = mx.array(prompts.cpu().numpy().astype(np.int32))
-        caches: list = [(None, None)] * len(self.layers)
-        inp = mx.array(xy)
-        y_list: list = [None] * bsz
+        cap = src
+        tokens: list[np.ndarray] = []                 # the sampled token of every row, per step
         idx_list: list = [None] * bsz
-        live = list(range(bsz))                                  # live row -> original batch index
         for idx in range(MAX_STEPS):
-            logits, caches = self._forward(inp, caches, mask)
-            if idx < MIN_TOKENS:
-                logits = logits[:, :-1]
-            samples = self._sample(logits, y, top_k, top_p, temperature, repetition_penalty)
-            greedy = mx.argmax(logits, axis=-1)
-            y = mx.concatenate([y, samples[:, None].astype(mx.int32)], axis=1)
-            mx.eval(y, greedy, caches)
-            s, g = np.array(samples), np.array(greedy)
-            done = (s == self.eos) | (g == self.eos)
-            stop = False
-            if done.any():
-                y_np = np.array(y)
-                for i in np.flatnonzero(done):
-                    idx_list[live[i]] = idx
-                    y_list[live[i]] = y_np[i, :-1]
-                keep = np.flatnonzero(~done)
-                live = [live[i] for i in keep]
-                if len(keep):
-                    sel = mx.array(keep.astype(np.int32))
-                    y = y[sel]
-                    caches = [(k[sel], v[sel]) for k, v in caches]
-                    row_mask = row_mask[keep]
-            if (early_stop_num != -1 and (y.shape[1] - prefix_len) > early_stop_num) or idx == MAX_STEPS - 1:
-                stop = True
-                y_np = np.array(y)
-                for i, b in enumerate(live):
-                    idx_list[b] = idx
-                    y_list[b] = y_np[i, :-1]
-            if None not in idx_list:
-                stop = True
-            if stop:
+            s, g = np.array(sample), np.array(greedy)    # waits for this step
+            tokens.append(s)
+            for i in np.flatnonzero((s == self.eos) | (g == self.eos)):
+                if idx_list[i] is None:
+                    idx_list[i] = idx
+            stop = (early_stop_num != -1 and idx + 1 > early_stop_num) or idx == MAX_STEPS - 1
+            if stop or None not in idx_list:
+                for i in range(bsz):
+                    if idx_list[i] is None:
+                        idx_list[i] = idx
                 break
-            # next step: the last token's embedding at its position, attending to all but x's left padding
-            row_mask = np.concatenate([row_mask, np.zeros((row_mask.shape[0], 1), dtype=np.float32)], axis=1)
-            mask = mx.array(row_mask)[:, None, None, :]
-            inp = (self.audio_emb[y[:, -1:]] * self.audio_x_scale
-                   + self.audio_alpha * self.audio_pe[prefix_len + idx][None, None, :])
-        for i in range(bsz):
-            if idx_list[i] is None:
-                idx_list[i] = MAX_STEPS - 1
-        del caches, y, inp, mask
+            cpos = src + idx                          # where this step's token goes in the caches
+            if cpos >= cap:          # grow the caches (and the padding mask) to the next multiple of CHUNK
+                cap = (cpos // CHUNK + 1) * CHUNK
+                ks = [mx.concatenate([k, mx.zeros((*k.shape[:2], cap - k.shape[2], k.shape[3]))], axis=2) for k in ks]
+                vs = [mx.concatenate([v, mx.zeros((*v.shape[:2], cap - v.shape[2], v.shape[3]))], axis=2) for v in vs]
+                pad_cap = mx.array(np.concatenate([pad, np.zeros((bsz, cap - src), dtype=bool)], axis=1))
+            sample, greedy, ks, vs, seen = self._step(
+                sample.astype(mx.int32), mx.array(cpos, dtype=mx.int32), mx.array(prefix_len + idx, dtype=mx.int32),
+                ks, vs, pad_cap, seen, mx.array(idx + 1 >= MIN_TOKENS), *sampling)
+            mx.async_eval(sample, greedy, ks, vs, seen)
+        gen = np.stack(tokens, axis=1)                # (B, steps)
+        out = [np.concatenate([prompt_np[i], gen[i, :idx_list[i]]]).astype(np.int64) for i in range(bsz)]
+        del ks, vs, seen, sample, greedy
         mx.clear_cache()
-        return [torch.from_numpy(np.asarray(t, dtype=np.int64)).to(device) for t in y_list], idx_list
+        return [torch.from_numpy(t).to(device) for t in out], idx_list

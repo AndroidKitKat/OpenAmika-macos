@@ -332,17 +332,21 @@ runs of each side alternating, 18 lines per side; other models were loading on t
 
 | | MPS + MLX GPT (default) | MPS, torch GPT | CPU |
 |---|---|---|---|
-| real-time factor, median [range] | 0.43 [0.39-0.48] | 0.58 [0.52-0.67] | 0.88 [0.78-1.20] |
-| GPT stage per line | 0.97 s [0.83-1.07] | 1.94 s [1.84-2.04] | 2.51 s [1.93-3.00] |
-| SoVITS stage per line | 0.67 s | 0.74 s | 1.36 s |
+| real-time factor, median [range] | 0.39 [0.38-0.49] | 0.57 [0.54-0.67] | 0.88 [0.78-1.20] |
+| GPT stage per line | 1.05 s [0.90-1.63] | 1.93 s [1.89-2.05] | 2.51 s [1.93-3.00] |
+| SoVITS stage per line | 0.81 s | 0.73 s | 1.36 s |
 | start-up to `/ping ok` | 7 s models + 13 s warm-up | 9 s + 36-49 s | |
 | memory | 4.2 GB on the GPU | 4.0 GB | 6.0 GB resident |
 
-The MPS and CPU columns of the GPT row come from two sessions (MPS torch was 2.48 s in the session with CPU, 1.94 s
-in the one with MLX); within each session the sides alternated. Upstream's own split under-reports SoVITS on MPS
-(its timestamp is taken while the decoder's work is still queued on the GPU); the SoVITS row is the wall time
-minus the other stages. The GPT stage is bound by the cost of each decode step, not by arithmetic: ~39 ms per step
-at batch 3 on both MPS and the CPU, ~12-13 ms per step on MLX (batch 2, on the same captured input).
+The CPU column comes from another session than the two MPS columns (MPS with torch's GPT was 2.48 s per line
+there); within each session the sides alternated. The GPT row is per line, and the lines' lengths differ between
+the columns (sampling draws differ), so the step times below compare the loops better. Upstream's own split
+under-reports SoVITS on MPS (its timestamp is taken while the decoder's work is still queued on the GPU); the SoVITS
+row is the wall time minus the other stages. The GPT stage is bound by a fixed cost per decode step, not by
+arithmetic: ~39 ms per step at batch 3 on both MPS and the CPU, 20-25 ms with upstream's loop on MPS at batch 2 and
+11.4-12.4 ms with MLX's, on the same captured input (fp16 weights would save another ~12 % per step on MLX but change
+greedy tokens, so they stay fp32). Over 30 seeds per line the two loops stop at the same token counts (Mann-Whitney
+p 0.33-0.98 per sentence).
 
 Each request logs its split (`ref + text + gpt + sovits` seconds); the GPT (text-to-semantic) stage
 dominates.

@@ -160,7 +160,7 @@ SILENT_TAKE_S = 0.2
 SEED_SPAN = 2 ** 32                  # upstream also seeds numpy, which takes 0 .. 2**32 - 1
 DEVICE_RE = re.compile(r"auto|cpu|mps|cuda(?::\d+)?")
 # The GPT loop on Apple Silicon: upstream's loop on MPS takes ~23-26 ms per decode step at batch 2 on an M1, its MLX
-# port (mlx_t2s.py) ~12-13 ms with the same tokens (greedy decoding gives identical ones), so auto takes MLX there.
+# port (mlx_t2s.py) ~11-12 ms with the same tokens (greedy decoding gives identical ones), so auto takes MLX there.
 GPT_RUNTIMES = ("auto", "torch", "mlx")
 
 
