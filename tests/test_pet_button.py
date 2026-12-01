@@ -227,7 +227,7 @@ class OtherSystemsTests(unittest.TestCase):
         answer = subprocess.run([sys.executable, "-c", pw._MacOS.check], capture_output=True).returncode
         self.assertEqual(answer == 0, pw.HOST_BINARY.is_file())
         self.assertEqual(pw.HOST_APP, pet.HOST_APP)                      # the gateway and pet.py look in one place
-        self.assertEqual(pw._MacOS.install_command("py", "req"), ["py", str(ROOT / "scripts" / "build_pet_macos.py")])
+        self.assertEqual(pw._MacOS.install_command("py", "req"), ["py", str(ROOT / "app-macos" / "build.py")])
 
     def test_harmless_elsewhere(self):
         with mock.patch.object(pw, "SUPPORTED", False):
@@ -344,7 +344,7 @@ if sys.platform == "win32":
     else:
         pet._kernel32().WaitForMultipleObjects(1, (wintypes.HANDLE * 1)(held), False, 60000)
     pet.release([held, ready])
-else:                                            # macOS: as pet-macos/ holds its flags
+else:                                            # macOS: as the app's pet mode (app-macos/) holds its flags
     import fcntl, select
 
     def raise_flag(path):
@@ -538,7 +538,7 @@ class InstallTests(unittest.TestCase):
         self.assertEqual(self.install(pip), {"ok": True})
         expected = ([ME, "-m", "pip", "install", "--disable-pip-version-check", "--no-input",
                      "-r", str(ROOT / "brain" / "requirements-pet.txt")] if WINDOWS
-                    else [ME, str(ROOT / "scripts" / "build_pet_macos.py")])
+                    else [ME, str(ROOT / "app-macos" / "build.py")])
         self.assertEqual(pip.commands[1], expected)
         self.assertIn("Successfully installed", self.log.read_text("utf-8"))
         self.assertEqual(pw._installed[ME][0], True)                     # kept: the button opens her at once

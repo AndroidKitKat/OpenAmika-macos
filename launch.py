@@ -71,8 +71,9 @@ PREFLIGHT = LOGS / 'preflight.json'
 NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 CORE_SCRIPTS = ('launch.py', 'brain/webui.py', 'speech/api.py', 'brain/embed_server.py', 'vision/vlm_service.py',
                 'messengers/service.py', 'pet.py',
-                # on macOS pet.py becomes her native window, so the process is named by the app's binary
-                'envs/pet/OpenAmika.app/Contents/MacOS/OpenAmika')
+                # on macOS pet.py becomes her native window, the app's executable in pet mode (never the app itself,
+                # which may run from this folder and starts this launcher)
+                'envs/app/OpenAmika.app/Contents/MacOS/OpenAmika pet')
 AGENT_HEALTH = {'hermes': ('HERMES_URL', '/health'), 'nanomuse': ('NANOMUSE_URL', '/api/health')}
 # the smart-home chain is several processes but one thing to the person: one row, one light
 IOT_SERVICES = ('mqtt', 'zigbee2mqtt')
@@ -2025,17 +2026,19 @@ class PageOpener:
 
 # ── her desktop pet (launch.py --pet) ────────────────────────────────────────────────────
 PET_REQUIREMENTS = os.path.join('brain', 'requirements-pet.txt')
-PET_BUILD = os.path.join('scripts', 'build_pet_macos.py')
+PET_BUILD = os.path.join('app-macos', 'build.py')
 
 
 def pet_check():
     """(level, detail) of the 'pet window' pre-flight line: pet.py runs in this Python (the brain's) and needs pywebview
-    in it on Windows, and her native window built on macOS (pet-macos/). Without it the page opens in the browser as
-    usual."""
+    in it on Windows, and on macOS the OpenAmika app (app-macos/), whose pet mode is her window. Without it the page
+    opens in the browser as usual."""
     if sys.platform == 'darwin':
-        if not (ROOT / 'envs' / 'pet' / 'OpenAmika.app' / 'Contents' / 'MacOS' / 'OpenAmika').is_file():
-            return 'err', (f'her native window is not built yet: {shown(sys.executable)} {PET_BUILD} '
-                           '(the page opens in your browser until then)')
+        started_by = os.environ.get('OPENAMIKA_APP', '')            # the OpenAmika.app that runs this launcher
+        if not (started_by and os.path.isfile(started_by)) and \
+                not (ROOT / 'envs' / 'app' / 'OpenAmika.app' / 'Contents' / 'MacOS' / 'OpenAmika').is_file():
+            return 'err', (f'her native window is part of the OpenAmika app, not built yet: {shown(sys.executable)} '
+                           f'{PET_BUILD} (the page opens in your browser until then)')
         return 'ok', 'her native window is built: it opens when speech is up (pet.py)'
     if os.name != 'nt':
         return 'err', 'her desktop pet window is for Windows and macOS; the page opens in your browser instead'

@@ -318,7 +318,7 @@ def test_a_rerun_after_an_interrupted_first_run_ends_with_ok_settings(checkout, 
     assert made == ["brain", "speech", "embed", "vision"]
     assert got["settings.json"][0] == "OK" and not any(mark == "!!" for mark, _ in got.values())
     assert got["vision model"] == ("OK", "Qwen/Qwen3-VL-2B-Instruct")
-    assert [n for n in got if n != "pet window"][-2:] == ["settings.json", "brain/.env"]   # after the environments
+    assert [n for n in got if n != "OpenAmika app"][-2:] == ["settings.json", "brain/.env"]   # after the environments
     start = ".\\Start_OpenAmika.bat" if core.IS_WIN else "./Start_OpenAmika.command" if core.IS_MAC else "launch.py"
     assert start in out.getvalue()                                         # PowerShell needs the .\
 
@@ -388,24 +388,24 @@ def test_check_on_an_empty_checkout_lists_everything_and_changes_nothing(checkou
     assert sorted(p.name for p in checkout.iterdir()) == [".env.example", "brain", "settings.example.json"]
 
 
-# ---- her desktop pet window on a Mac: built with the rest when Swift is there ---------------------------------------
+# ---- OpenAmika.app on a Mac (her desktop pet window is its pet mode): built with the rest when Swift is there -------
 @pytest.fixture()
-def pet_sources(checkout, monkeypatch):
-    """A checkout with pet-macos/ on a Mac; build_pet_macos.py played: it makes the app and stamps its sources."""
+def app_sources(checkout, monkeypatch):
+    """A checkout with app-macos/ on a Mac; app-macos/build.py played: it makes the app and stamps its sources."""
     apple_silicon(monkeypatch)
-    (checkout / "pet-macos").mkdir()
-    (checkout / "pet-macos" / "main.swift").write_text("print(1)\n", "ascii")
+    (checkout / "app-macos" / ".build").mkdir(parents=True)
+    (checkout / "app-macos" / "main.swift").write_text("print(1)\n", "ascii")
     builds = []
     real_run = core.subprocess.run
 
     def run(cmd, *a, **kw):
-        if any(str(part).endswith("build_pet_macos.py") for part in cmd):
+        if any(str(part).endswith(str(Path("app-macos", "build.py"))) for part in cmd):
             builds.append(cmd)
-            binary = checkout / "envs" / "pet" / "OpenAmika.app" / "Contents" / "MacOS" / "OpenAmika"
+            binary = checkout / "envs" / "app" / "OpenAmika.app" / "Contents" / "MacOS" / "OpenAmika"
             binary.parent.mkdir(parents=True, exist_ok=True)
             binary.write_text("app", "ascii")
-            stamp = checkout / "envs" / "pet" / "openamika-source.sha256"
-            stamp.write_text(core_pet_digest(checkout) + "\n", "ascii")
+            stamp = checkout / "envs" / "app" / "openamika-source.sha256"
+            stamp.write_text(core.app_source_digest(checkout / "app-macos") + "\n", "ascii")
             return core.subprocess.CompletedProcess(cmd, 0)
         return real_run(cmd, *a, **kw)
 
@@ -413,42 +413,38 @@ def pet_sources(checkout, monkeypatch):
     return builds
 
 
-def core_pet_digest(checkout):
-    from build_pet_macos import source_digest
-    return source_digest(checkout / "pet-macos")
-
-
-def run_pet_step(*argv):
+def run_app_step(*argv):
     core.ROWS.clear()
     steps = core.base.Steps()
-    steps.run("pet window", core.ensure_pet_window, core.argparse.Namespace(check="--check" in argv))
-    return rows()["pet window"], steps.failed
+    steps.run("OpenAmika app", core.ensure_mac_app, core.argparse.Namespace(check="--check" in argv))
+    return rows()["OpenAmika app"], steps.failed
 
 
-def test_the_pet_window_is_built_once_and_again_when_its_sources_change(checkout, pet_sources, monkeypatch):
+def test_the_app_is_built_once_and_again_when_its_sources_change(checkout, app_sources, monkeypatch):
     monkeypatch.setattr(core, "swift_found", lambda: True)
-    assert run_pet_step("--check") == (("!!", "not built yet: run this script without --check to build it"),
-                                       ["pet window"])
-    assert pet_sources == []                                               # --check builds nothing
-    (mark, detail), failed = run_pet_step()
-    assert mark == "OK" and "built" in detail and len(pet_sources) == 1 and failed == []
-    assert run_pet_step("--check")[0] == ("OK", f"{core.rel(checkout / 'envs' / 'pet' / 'OpenAmika.app')} "
-                                                "(built from this pet-macos/)")
-    run_pet_step()
-    assert len(pet_sources) == 1                                           # in place: not built again
-    (checkout / "pet-macos" / "main.swift").write_text("print(2)\n", "ascii")   # an update changed her window
-    (mark, detail), failed = run_pet_step("--check")
-    assert mark == "!!" and detail.startswith("pet-macos/ changed since it was built") and failed == ["pet window"]
-    run_pet_step()
-    assert len(pet_sources) == 2 and run_pet_step("--check")[0][0] == "OK"
-    (checkout / "pet-macos" / ".DS_Store").write_bytes(b"\0")             # Finder's files are no change
-    assert run_pet_step("--check")[0][0] == "OK"
+    assert run_app_step("--check") == (("!!", "not built yet: run this script without --check to build it"),
+                                       ["OpenAmika app"])
+    assert app_sources == []                                               # --check builds nothing
+    (mark, detail), failed = run_app_step()
+    assert mark == "OK" and "built" in detail and len(app_sources) == 1 and failed == []
+    assert run_app_step("--check")[0] == ("OK", f"{core.rel(checkout / 'envs' / 'app' / 'OpenAmika.app')} "
+                                                "(built from this app-macos/)")
+    run_app_step()
+    assert len(app_sources) == 1                                           # in place: not built again
+    (checkout / "app-macos" / "main.swift").write_text("print(2)\n", "ascii")   # an update changed the app
+    (mark, detail), failed = run_app_step("--check")
+    assert mark == "!!" and detail.startswith("app-macos/ changed since it was built") and failed == ["OpenAmika app"]
+    run_app_step()
+    assert len(app_sources) == 2 and run_app_step("--check")[0][0] == "OK"
+    (checkout / "app-macos" / ".DS_Store").write_bytes(b"\0")             # Finder's files are no change
+    (checkout / "app-macos" / ".build" / "debug.yaml").write_text("x", "ascii")   # nor are SwiftPM's (swift test)
+    assert run_app_step("--check")[0][0] == "OK"
 
 
-def test_without_swift_the_pet_window_is_informational_and_check_still_passes(checkout, pet_sources):
-    (mark, detail), failed = run_pet_step("--check")
+def test_without_swift_the_app_is_informational_and_check_still_passes(checkout, app_sources):
+    (mark, detail), failed = run_app_step("--check")
     assert mark == "--" and "xcode-select --install" in detail and "browser" in detail and failed == []
-    assert run_pet_step()[0][0] == "--" and pet_sources == []
+    assert run_app_step()[0][0] == "--" and app_sources == []
 
 
 def test_a_mac_setup_ends_with_the_voice_step_left_to_the_person(checkout, monkeypatch):
@@ -462,7 +458,7 @@ def test_a_mac_setup_ends_with_the_voice_step_left_to_the_person(checkout, monke
     with contextlib.redirect_stdout(io.StringIO()) as out:
         assert core.main(["--no-token-prompt"]) == 0
     text = out.getvalue()
-    assert rows()["pet window"][0] == "--"                               # the fixture's Mac has no Swift
+    assert rows()["OpenAmika app"][0] == "--"                             # the fixture's Mac has no Swift
     assert "One step is left, and only you can do it" in text and "accept yourself (type yes)" in text
     voice = core.rel(core.env_python(checkout / "envs" / "brain")) + " " + str(Path("scripts", "setup_tts.py"))
     assert f"1. {voice}" in text and "2. ./Start_OpenAmika.command" in text

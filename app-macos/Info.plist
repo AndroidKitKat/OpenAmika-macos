@@ -3,12 +3,14 @@
 <plist version="1.0">
 <dict>
 	<key>CFBundleIdentifier</key>
-	<string>org.openamika.pet</string>
+	<string>org.openamika.app</string>
 	<key>CFBundleName</key>
 	<string>OpenAmika</string>
 	<key>CFBundleDisplayName</key>
 	<string>OpenAmika</string>
 	<key>CFBundleExecutable</key>
+	<string>OpenAmika</string>
+	<key>CFBundleIconFile</key>
 	<string>OpenAmika</string>
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
@@ -16,14 +18,24 @@
 	<string>1.0</string>
 	<key>CFBundleVersion</key>
 	<string>1</string>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>en</string>
+	<key>LSApplicationCategoryType</key>
+	<string>public.app-category.entertainment</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>13.0</string>
-	<key>LSUIElement</key>
-	<true/>
+	<key>NSPrincipalClass</key>
+	<string>NSApplication</string>
 	<key>NSHighResolutionCapable</key>
 	<true/>
+	<key>NSSupportsAutomaticTermination</key>
+	<false/>
+	<key>NSHumanReadableCopyright</key>
+	<string>OpenAmika: MIT. Amika's voice, Live2D model and art: MekaHime Inc., personal-use license, not part of this app.</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>Amika hears you when you switch her microphone on.</string>
+	<key>NSCameraUsageDescription</key>
+	<string>Amika sees you through the camera when you switch her eyes on.</string>
 	<key>NSAppTransportSecurity</key>
 	<dict>
 		<key>NSAllowsLocalNetworking</key>

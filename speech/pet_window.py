@@ -4,8 +4,8 @@
 
 The window itself is pet.py (repo root): the Use page with ?pet=1 in a frameless, see-through, always-on-top
 window. pet.py runs in the brain environment's Python. On Windows it is a pywebview window, an optional install
-(brain/requirements-pet.txt); on macOS pet.py hands its process over to a small native app (pet-macos/, built into
-envs/pet/OpenAmika.app by scripts/build_pet_macos.py). This module runs inside the speech server (speech/api.py: GET /api/pet and
+(brain/requirements-pet.txt); on macOS pet.py hands its process over to the OpenAmika app in pet mode (app-macos/,
+built into envs/app/OpenAmika.app by app-macos/build.py). This module runs inside the speech server (speech/api.py: GET /api/pet and
 POST /api/pet/open, /api/pet/close, /api/pet/install), which starts that Python, waits until her page is alive in the
 window, and can ask the window to close.
 
@@ -13,7 +13,7 @@ How the two processes find each other: pet.py holds a flag for as long as its wi
 instance_name() there: the same name, made from the folder OpenAmika is in), and raises a second one, "<name>-ready",
 when her page in the window has asked for its hand-over. The first flag being held means "her window is open";
 setting it means "close now". On Windows a flag is a named event; on macOS (where pet.py's process becomes her native
-window, pet-macos/) a file in ~/Library/Caches/OpenAmika that the window holds an flock on, and "close now" is a write
+window, app-macos/) a file in ~/Library/Caches/OpenAmika that the window holds an flock on, and "close now" is a write
 to it. Either way the system drops the flag with the process, so nothing stale is left behind after a crash.
 _Windows and _MacOS below are the two systems' halves (FLAGS).
 
@@ -52,9 +52,9 @@ LOCAL_NAMES = frozenset({'localhost', '127.0.0.1', '::1'})
 FORWARDED = ('x-forwarded-for', 'x-forwarded-host', 'x-forwarded-proto', 'forwarded', 'x-real-ip',
              'tailscale-user-login')
 RECHECK_S = 10.0                 # "pywebview is missing" is asked again after this long; "it is there" is kept
-HOST_APP = ROOT / 'envs' / 'pet' / 'OpenAmika.app'    # macOS: her native window (pet.py HOST_APP)
+HOST_APP = ROOT / 'envs' / 'app' / 'OpenAmika.app'    # macOS: the app her window is part of (pet.py HOST_APP)
 HOST_BINARY = HOST_APP / 'Contents' / 'MacOS' / 'OpenAmika'
-BUILD = ROOT / 'scripts' / 'build_pet_macos.py'
+BUILD = ROOT / 'app-macos' / 'build.py'
 
 _installed = {}                  # python path -> (verdict, when it was checked)
 _child = None                    # the pet.py process this server started (None: none, or she was opened another way)
@@ -208,10 +208,12 @@ class _Windows:
 
 
 class _MacOS:
-    """pet.py hands over to her native window (pet-macos/, built into HOST_APP by scripts/build_pet_macos.py). A flag
-    is a file that the window holds an exclusive flock on; a write to it is "close now"."""
+    """pet.py hands over to her native window: the OpenAmika app in pet mode (app-macos/, built into HOST_APP by
+    app-macos/build.py), or the OpenAmika.app that started her (OPENAMIKA_APP, pet.py host()). A flag is a file that
+    the window holds an exclusive flock on; a write to it is "close now"."""
 
-    check = f'import os, sys; sys.exit(0 if os.path.isfile({str(HOST_BINARY)!r}) else 3)'
+    check = ('import os, sys; app = os.environ.get("OPENAMIKA_APP", ""); '
+             f'sys.exit(0 if (app and os.path.isfile(app)) or os.path.isfile({str(HOST_BINARY)!r}) else 3)')
     installer, missing, needs = 'The build', 'her native window is still not there', 'her native window, built here'
 
     @staticmethod
@@ -416,7 +418,8 @@ def close(name=None, wait=6.0) -> dict:
 def install(python=None, requirements=REQUIREMENTS, log=INSTALL_LOG, timeout=600.0) -> dict:
     """The page's "Install and open". Windows: pip-install her window's one package (pywebview, about 5 MB) into the
     Python her window runs in, as the README's `python -m pip install -r brain/requirements-pet.txt`. macOS: build her
-    native window with that Python, as `python scripts/build_pet_macos.py` (Swift, from the Command Line Tools)."""
+    native window with that Python, as `python app-macos/build.py` (the OpenAmika app, Swift, from the Command Line
+    Tools)."""
     if not SUPPORTED:
         return _failed(UNSUPPORTED, 'unsupported')
     python = Path(python or pet_python())

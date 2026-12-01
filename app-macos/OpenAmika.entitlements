@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- The hardened runtime's exceptions OpenAmika.app needs, and no more (app-macos/README.md, "Signing"):
+     - the microphone and the camera, for her page in the window and in her desktop pet window.
+     No sandbox: the app runs launch.py and the setups with the Python environments in the OpenAmika folder, which a
+     sandboxed app may not execute. Those Pythons are separate processes with their own signatures, so the app needs
+     no JIT, unsigned-memory or library-validation exception for them; WebKit runs pages in its own processes. -->
+<plist version="1.0">
+<dict>
+	<key>com.apple.security.device.audio-input</key>
+	<true/>
+	<key>com.apple.security.device.camera</key>
+	<true/>
+</dict>
+</plist>

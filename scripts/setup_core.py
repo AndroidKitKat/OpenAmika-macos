@@ -34,9 +34,9 @@ What it makes, all inside this folder and all git-ignored:
     settings.json  from settings.example.json, pointing at these environments (an existing one is never changed);
                    written after the environments, so a run stopped half-way never leaves it naming missing ones
     brain/.env     from .env.example: your OpenRouter key goes there, or into the first-run wizard on the Use page
-    envs/pet/      macOS only: her desktop pet window, OpenAmika.app, built from pet-macos/ by
-                   scripts/build_pet_macos.py when Swift (the Xcode Command Line Tools) is there; built again when
-                   pet-macos/ changed (envs/pet/openamika-source.sha256)
+    envs/app/      macOS only: OpenAmika.app (double-click starts her; its pet mode is her desktop pet window),
+                   built from app-macos/ by app-macos/build.py when Swift (the Xcode Command Line Tools) is there;
+                   built again when app-macos/ changed (envs/app/openamika-source.sha256)
 
 Every step prints what it does; the summary at the end has one row per part (OK, -- skipped or informational, !!
 failed, each with its fix) and the exit code is 1 if any row is !! (130 after Ctrl-C). Running it again is the fix
@@ -863,7 +863,7 @@ def ensure_env_file(args: argparse.Namespace) -> None:
                                  "Ollama needs none")
 
 
-# ---- her desktop pet window (macOS) -----------------------------------------------------------------------------
+# ---- OpenAmika.app, with her desktop pet window (macOS) ----------------------------------------------------------
 def swift_found() -> bool:
     """The Xcode Command Line Tools are installed. /usr/bin/swift exists on every Mac, but without them it only opens
     Apple's install dialog, so ask xcode-select where the tools are."""
@@ -874,32 +874,45 @@ def swift_found() -> bool:
         return False
 
 
-def ensure_pet_window(args: argparse.Namespace) -> None:
-    """envs/pet/OpenAmika.app, built from pet-macos/ when it is missing or older than those sources. Optional: without
-    Swift the row is informational and she opens in the browser instead."""
-    from build_pet_macos import source_digest
-    out = ENVS / "pet"                                               # build_pet_macos.py OUT, APP, STAMP
+APP_BUILD = Path(__file__).resolve().parent.parent / "app-macos" / "build.py"
+
+
+def app_source_digest(source: Path) -> str:
+    """app-macos/build.py's source_digest (the stamp it writes next to the app), loaded by its path."""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("openamika_app_build", APP_BUILD)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.source_digest(source)
+
+
+def ensure_mac_app(args: argparse.Namespace) -> None:
+    """envs/app/OpenAmika.app (double-click starts her; its pet mode is her desktop pet window), built from
+    app-macos/ when it is missing or older than those sources. Optional: without Swift the row is informational and
+    she starts from Start_OpenAmika.command in your browser instead."""
+    out = ENVS / "app"                                               # app-macos/build.py OUT, APP_NAME, STAMP_NAME
     app, stamp = out / "OpenAmika.app", out / "openamika-source.sha256"
     binary = app / "Contents" / "MacOS" / "OpenAmika"
     built = binary.is_file() and stamp.is_file() and \
-        stamp.read_text("ascii").strip() == source_digest(ROOT / "pet-macos")
+        stamp.read_text("ascii").strip() == app_source_digest(ROOT / "app-macos")
     if built:
-        row("OK ", "pet window", f"{rel(app)} (built from this pet-macos/)")
+        row("OK ", "OpenAmika app", f"{rel(app)} (built from this app-macos/)")
         return
-    why = ("pet-macos/ changed since it was built" if binary.is_file() else "not built yet")
+    why = ("app-macos/ changed since it was built" if binary.is_file() else "not built yet")
     if not swift_found():
-        row("-- ", "pet window", f"{why}: building her desktop window needs the Xcode Command Line Tools "
-                                 "(xcode-select --install), then run this script again. Until then she opens in your "
-                                 "browser")
+        row("-- ", "OpenAmika app", f"{why}: building it needs the Xcode Command Line Tools (xcode-select --install), "
+                                    "then run this script again. Until then Start_OpenAmika.command starts her in your "
+                                    "browser")
         return
     if args.check:
         raise SetupError(f"{why}: run this script without --check to build it")
-    log("building her desktop pet window (pet-macos/, Swift; the first build takes a few minutes)")
-    if subprocess.run([sys.executable, "-X", "utf8", str(ROOT / "scripts" / "build_pet_macos.py")],
+    log("building OpenAmika.app (app-macos/, Swift; the first build takes a few minutes)")
+    if subprocess.run([sys.executable, "-X", "utf8", str(ROOT / "app-macos" / "build.py")],
                       stdin=subprocess.DEVNULL).returncode != 0 or not binary.is_file():
         raise SetupError("the build failed (its output is above); run this script again, or build it alone: "
-                         "envs/brain/bin/python scripts/build_pet_macos.py. She opens in your browser until then")
-    row("OK ", "pet window", f"{rel(app)} (built; macOS asks once whether OpenAmika may use the microphone)")
+                         "python3 app-macos/build.py. Start_OpenAmika.command starts her in your browser until then")
+    row("OK ", "OpenAmika app", f"{rel(app)} (built; double-click it to start her. macOS asks once whether OpenAmika "
+                                "may use the microphone)")
 
 
 # ---- main -------------------------------------------------------------------------------------------------------
@@ -998,7 +1011,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         steps.run("settings.json", ensure_settings, device, vision_on, args)
         steps.run("brain/.env", ensure_env_file, args)
         if IS_MAC:
-            steps.run("pet window", ensure_pet_window, args)
+            steps.run("OpenAmika app", ensure_mac_app, args)
     except KeyboardInterrupt:
         row("!! ", "interrupted", "Ctrl-C (run this script again to resume; finished steps are kept)")
         rc = 130

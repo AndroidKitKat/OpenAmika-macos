@@ -148,9 +148,12 @@ class LaunchPetTests(unittest.TestCase):
             with mock.patch.object(launch, "ROOT", Path(tmp)):
                 level, detail = launch.pet_check()
             self.assertEqual(level, "err")
-            self.assertIn(os.path.join("scripts", "build_pet_macos.py"), detail)
+            self.assertIn(os.path.join("app-macos", "build.py"), detail)
             self.assertIn("browser", detail)
-            host = Path(tmp) / "envs" / "pet" / "OpenAmika.app" / "Contents" / "MacOS" / "OpenAmika"
+            with mock.patch.object(launch, "ROOT", Path(tmp)), \
+                    mock.patch.dict(launch.os.environ, {"OPENAMIKA_APP": str(ROOT / "pet.py")}):
+                self.assertEqual(launch.pet_check()[0], "ok")       # the app that runs this launcher is her window
+            host = Path(tmp) / "envs" / "app" / "OpenAmika.app" / "Contents" / "MacOS" / "OpenAmika"
             host.parent.mkdir(parents=True)
             host.write_bytes(b"")
             with mock.patch.object(launch, "ROOT", Path(tmp)):
@@ -189,9 +192,19 @@ class LaunchPetTests(unittest.TestCase):
         stop = (ROOT / "Stop_OpenAmika.ps1").read_text("utf-8-sig")
         self.assertIn("(Join-Path $root 'pet.py')", stop)
 
+    def test_her_window_is_this_folders_but_the_app_that_starts_her_is_not(self):
+        # on macOS her window is the app's executable in pet mode; the app itself runs this launcher and must never
+        # be taken for a part of her by the grace cleanup or --stop
+        app = str(ROOT / "envs" / "app" / "OpenAmika.app" / "Contents" / "MacOS" / "OpenAmika")
+        procs = [{"pid": 11, "ppid": 1, "name": "OpenAmika", "exe": app, "cmd": app + " pet --url http://localhost:1"},
+                 {"pid": 12, "ppid": 1, "name": "OpenAmika", "exe": app, "cmd": app}]
+        with mock.patch.object(launch, "INSTANCE", ROOT / "logs" / "no-such-instance.json"):
+            self.assertEqual(launch.own_pids(procs), {11})
+
 
 class NativeHandOverTests(unittest.TestCase):
-    """macOS: pet.py hands its process over to her native window (pet-macos/) with its own options."""
+    """macOS: pet.py hands its process over to her native window, the OpenAmika app's pet mode (app-macos/), with
+    its own options."""
 
     def args(self, *argv):
         with mock.patch.object(pet, "become", side_effect=SystemExit("became")) as become, \
@@ -210,7 +223,7 @@ class NativeHandOverTests(unittest.TestCase):
     def test_her_options_and_what_only_pet_py_knows(self):
         command = self.args(("url", "http://localhost:53010"), ("power", True), ("mic", True),
                             ("voice_output", False), ("close_with", 4242))
-        self.assertEqual(command, [str(ROOT / "pet.py"), "--url", "http://localhost:53010", "--root", str(ROOT),
+        self.assertEqual(command, [str(ROOT / "pet.py"), "pet", "--url", "http://localhost:53010", "--root", str(ROOT),
                                    "--instance", pet.instance_name(), "--power", "--mic", "--no-voice-output",
                                    "--close-with", "4242"])
         self.assertEqual(self.args(("url", "http://localhost:53010/"), ("debug", True))[-1], "--debug")
@@ -220,8 +233,16 @@ class NativeHandOverTests(unittest.TestCase):
         with mock.patch.object(pet, "HOST", ROOT / "envs" / "no-such-app"), mock.patch("sys.stderr") as err:
             self.assertEqual(pet.open_native(pet.main.__globals__["argparse"].Namespace(**self.namespace())), 2)
         said = "".join(call.args[0] for call in err.write.call_args_list)
-        self.assertIn(os.path.join("scripts", "build_pet_macos.py"), said)
+        self.assertIn(os.path.join("app-macos", "build.py"), said)
         self.assertIn("browser", said)
+
+    def test_the_app_that_started_her_is_her_window(self):
+        # OpenAmika.app passes its own executable down to everything it starts: wherever the app was copied, her pet
+        # window is that app, so macOS asks one app for the microphone
+        with mock.patch.dict(pet.os.environ, {pet.APP_ENV: str(ROOT / "launch.py")}):
+            self.assertEqual(self.args(("url", "http://x:1"))[:2], [str(ROOT / "launch.py"), "pet"])
+        with mock.patch.dict(pet.os.environ, {pet.APP_ENV: str(ROOT / "envs" / "no-such-app")}):
+            self.assertEqual(self.args(("url", "http://x:1"))[0], str(ROOT / "pet.py"))   # gone: the one built here
 
     def test_nobody_answers(self):
         with mock.patch.object(pet, "HOST", ROOT / "pet.py"), mock.patch.object(pet, "reachable", return_value=False), \

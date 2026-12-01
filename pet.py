@@ -3,9 +3,9 @@
 # SPDX-License-Identifier: MIT
 """OpenAmika's desktop pet: her Live2D stage alone, in a transparent, always-on-top window on your desktop.
 
-On macOS this script checks its options and her address, then hands its process over to her native window
-(pet-macos/, built into envs/pet/OpenAmika.app by scripts/build_pet_macos.py: open_native() below), which keeps the
-contract described here. Everything else below is the Windows window.
+On macOS this script checks its options and her address, then hands its process over to her native window: the
+OpenAmika app's own executable in pet mode (app-macos/, built into envs/app/OpenAmika.app by app-macos/build.py;
+open_native() below), which keeps the contract described here. Everything else below is the Windows window.
 
     envs\\brain\\Scripts\\python.exe pet.py           her window, for the OpenAmika that runs from this folder
     ... --url http://localhost:53000                another address (default: settings.json "chat_port")
@@ -59,9 +59,10 @@ SWP_NOZORDER, SWP_NOACTIVATE = 0x0004, 0x0010
 SYNCHRONIZE, INFINITE = 0x00100000, 0xFFFFFFFF
 ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS = 5, 183
 READY = '-ready'                 # the second event's name: instance_name() + READY (speech/pet_window.py READY)
-HOST_APP = ROOT / 'envs' / 'pet' / 'OpenAmika.app'   # macOS: scripts/build_pet_macos.py (speech/pet_window.py HOST_APP)
+HOST_APP = ROOT / 'envs' / 'app' / 'OpenAmika.app'   # macOS: app-macos/build.py (speech/pet_window.py HOST_APP)
 HOST = HOST_APP / 'Contents' / 'MacOS' / 'OpenAmika'
-BUILD = os.path.join('scripts', 'build_pet_macos.py')
+BUILD = os.path.join('app-macos', 'build.py')
+APP_ENV = 'OPENAMIKA_APP'        # set by OpenAmika.app for what it starts: its own executable (speech/pet_window.py)
 
 
 # ── plain helpers (no pywebview, no Windows; tests/test_pet.py) ─────────────────────────────────────────────────
@@ -585,11 +586,19 @@ def prepare(window, api: PetApi, base: str, size: tuple) -> None:
     form.webview.CoreWebView2InitializationCompleted += on_ready
 
 
-# ── macOS: the native window (pet-macos/, built into HOST_APP) ──────────────────────────────────────────────────────
+# ── macOS: the native window (app-macos/, built into HOST_APP) ─────────────────────────────────────────────────────
+def host() -> Path:
+    """The app whose executable her window is: the OpenAmika.app that started her (OPENAMIKA_APP, wherever it was
+    copied: then macOS asks one app, the running one, for the microphone), else the one built in this folder."""
+    started_by = os.environ.get(APP_ENV, '')
+    return Path(started_by) if started_by and os.path.isfile(started_by) else HOST
+
+
 def native_command(args, base: str) -> list:
-    """The native window's command line: pet.py's own options, and what only pet.py knows (this folder, the flag's
-    name). The window's state travels as it does to pywebview: power and mic here, audio labels in AMIKA_PET_AUDIO."""
-    command = [str(HOST), '--url', base, '--root', str(ROOT), '--instance', instance_name()]
+    """The native window's command line: the app's pet mode, pet.py's own options, and what only pet.py knows (this
+    folder, the flag's name). The window's state travels as it does to pywebview: power and mic here, audio labels in
+    AMIKA_PET_AUDIO."""
+    command = [str(host()), 'pet', '--url', base, '--root', str(ROOT), '--instance', instance_name()]
     command += ['--power'] if args.power else []
     command += ['--mic'] if args.mic else []
     if args.voice_output is not None:
@@ -625,10 +634,11 @@ def become(command: list) -> None:
 
 
 def open_native(args) -> int:
-    """macOS: her window is a small native app (AppKit, WebKit), with the same options, flags, bridge and exit codes
-    as the pywebview window on Windows; this process becomes it."""
-    if not HOST.is_file():
-        print('Her desktop pet window is not built yet on this Mac. Build it once (needs the Xcode Command Line Tools):\n'
+    """macOS: her window is the OpenAmika app in pet mode (AppKit, WebKit), with the same options, flags, bridge and
+    exit codes as the pywebview window on Windows; this process becomes it."""
+    if not host().is_file():
+        print('Her desktop pet window is part of the OpenAmika app, which is not built yet on this Mac. Build it once '
+              '(needs the Xcode Command Line Tools):\n'
               f'    "{sys.executable}" {BUILD}\n'
               '(from this folder; meanwhile the page opens in your browser)', file=sys.stderr)
         return 2

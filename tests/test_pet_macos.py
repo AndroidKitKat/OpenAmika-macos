@@ -1,9 +1,10 @@
-"""Her native desktop window on macOS (pet-macos/, envs/pet/OpenAmika.app), run for real against a stand-in page.
+"""Her native desktop window on macOS (the OpenAmika app in pet mode: app-macos/, envs/app/OpenAmika.app), run for
+real against a stand-in page.
 
 Each test opens her window for a few seconds (borderless and see-through: a small pink shape at the bottom right of the
 screen), with a flag name and a folder of its own, so a window of hers that is open meanwhile is not touched. The page
 is a stand-in for /use?pet=1 that uses the bridge the way ui/use.js does and reports what it saw. Skipped where the app
-is not built (python scripts/build_pet_macos.py) and on other systems.
+is not built (python3 app-macos/build.py) and on other systems.
 """
 import http.server
 import importlib.util
@@ -106,7 +107,7 @@ class NativeWindowTests(unittest.TestCase):
             self.addCleanup(pw.flag_path(flag).unlink, missing_ok=True)
 
     def open(self, *options, url=None, env=None):
-        command = [str(pet.HOST), "--url", url or self.server.base, "--root", str(self.root), "--instance", self.name,
+        command = [str(pet.HOST), "pet", "--url", url or self.server.base, "--root", str(self.root), "--instance", self.name,
                    *options]
         proc = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                                 env={**os.environ, **(env or {})})
@@ -205,7 +206,7 @@ class NativeWindowTests(unittest.TestCase):
         self.assertFalse(pw.running(self.name))
 
     def test_bad_options(self):
-        bad = subprocess.run([str(pet.HOST), "--url", self.server.base], capture_output=True, text=True, timeout=20)
+        bad = subprocess.run([str(pet.HOST), "pet", "--url", self.server.base], capture_output=True, text=True, timeout=20)
         self.assertEqual(bad.returncode, 2)
         self.assertIn("usage", bad.stderr)
 

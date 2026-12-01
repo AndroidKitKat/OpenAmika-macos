@@ -29,6 +29,10 @@ controls_verification.json
 # ── Python environments made by scripts/setup_core.py (venvs in envs\<name>) ──
 envs/
 
+# ── SwiftPM's build folders (app-macos/build.py builds into envs/app/build) ──
+app-macos/.build/
+app-macos/.swiftpm/
+
 # ── Large model weights and licensed assets (bring your own / download) ──
 speech/models/*
 !speech/models/DOWNLOAD.md

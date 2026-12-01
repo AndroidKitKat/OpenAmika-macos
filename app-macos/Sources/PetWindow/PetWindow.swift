@@ -2,11 +2,13 @@
 // SPDX-License-Identifier: MIT
 //
 // Her desktop pet window on macOS: the Use page with ?pet=1 in a WKWebView, in a borderless, see-through panel that
-// floats over every Space and over full-screen apps. pet.py starts it (it hands its own process over to this app, so
-// the launcher and the speech gateway see the same process they started) with the same options it takes itself:
+// floats over every Space and over full-screen apps. It is the OpenAmika app's own executable in pet mode (one app,
+// one bundle id, so macOS asks for the microphone once). pet.py starts it (it hands its own process over to this
+// executable, so the launcher and the speech gateway see the same process they started) with the options it takes
+// itself:
 //
-//   OpenAmika --url http://localhost:53000 --root <OpenAmika folder> --instance <pet.py instance_name()>
-//             [--power] [--mic] [--voice-output | --no-voice-output] [--close-with PID] [--debug]
+//   OpenAmika pet --url http://localhost:53000 --root <OpenAmika folder> --instance <pet.py instance_name()>
+//                 [--power] [--mic] [--voice-output | --no-voice-output] [--close-with PID] [--debug]
 //
 // The contract is pet.py's (see its docstring and README_IF_YOU_ARE_AI_AGENT.md §8.2):
 // - while the window lives this process holds an flock on ~/Library/Caches/OpenAmika/<instance>.lock (the flag that
@@ -239,6 +241,19 @@ final class Pet: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUIDelegate
         if let audio { state["audio"] = audio }
         handoverState = state
         needsAudio = audio != nil
+    }
+
+    /// Her window runs from the app's bundle, so macOS takes it for the running app: a double-click on OpenAmika.app
+    /// (or its Dock icon) reaches this process instead of starting the app. Start the app for it; when the app runs
+    /// already, it brings its own window forward and the new copy leaves.
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        say("pet: OpenAmika.app was opened while her window holds it: starting the app")
+        let configuration = NSWorkspace.OpenConfiguration()
+        configuration.createsNewApplicationInstance = true
+        NSWorkspace.shared.openApplication(at: Bundle.main.bundleURL, configuration: configuration) { _, error in
+            if let error { say("pet: could not start the OpenAmika app: \(error.localizedDescription)") }
+        }
+        return false
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -505,37 +520,59 @@ final class Pet: NSObject, NSApplicationDelegate, NSWindowDelegate, WKUIDelegate
         sources.forEach { $0.cancel() }
         ready?.lower()                       // before the browser page below opens: it asks "is her window open?"
         held?.lower()
-        if openPage, exitCode == 0 { NSWorkspace.shared.open(base.appendingPathComponent("use")) }
+        if openPage, exitCode == 0 {
+            if ProcessInfo.processInfo.environment[PetWindow.appEnvironment] != nil {
+                // the app started her (its launcher, its gateway, then pet.py): its own window takes her back
+                DistributedNotificationCenter.default().postNotificationName(
+                    PetWindow.showPage, object: URL(fileURLWithPath: options.root).standardizedFileURL.path,
+                    userInfo: nil, deliverImmediately: true)
+            } else {
+                NSWorkspace.shared.open(base.appendingPathComponent("use"))
+            }
+        }
         exit(exitCode)
     }
 }
 
 // MARK: main
 
-guard let options = Options.parse(CommandLine.arguments.dropFirst()), let base = URL(string: options.url),
-      base.scheme != nil, base.host != nil else {
-    say("usage: OpenAmika --url URL --root FOLDER --instance NAME [--power] [--mic] [--voice-output|--no-voice-output] "
-        + "[--close-with PID] [--debug]  (pet.py starts it)")
-    exit(2)
-}
-var audio: [String: Any]? = nil
-if let text = ProcessInfo.processInfo.environment["AMIKA_PET_AUDIO"], text != "null" {
-    guard let object = try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any] else {
-        say("Invalid desktop audio selections.")
-        exit(2)
+public enum PetWindow {
+    /// Set by the app for everything it starts: its own executable, which pet.py hands over to.
+    public static let appEnvironment = "OPENAMIKA_APP"
+    /// Her pet window's "full page": the app that started her shows her page in its window (object: the folder).
+    public static let showPage = Notification.Name("org.openamika.app.show-page")
+    /// A second copy of the app (a double-click while it runs) asks the running one to show its window.
+    public static let showWindow = Notification.Name("org.openamika.app.show-window")
+
+    /// Her desktop pet window for `arguments` (what follows `pet` on the command line); never returns.
+    public static func run(_ arguments: ArraySlice<String>) -> Never {
+        guard let options = Options.parse(arguments), let base = URL(string: options.url), base.scheme != nil,
+              base.host != nil else {
+            say("usage: OpenAmika pet --url URL --root FOLDER --instance NAME [--power] [--mic] "
+                + "[--voice-output|--no-voice-output] [--close-with PID] [--debug]  (pet.py starts it)")
+            exit(2)
+        }
+        var audio: [String: Any]? = nil
+        if let text = ProcessInfo.processInfo.environment["AMIKA_PET_AUDIO"], text != "null" {
+            guard let object = try? JSONSerialization.jsonObject(with: Data(text.utf8)) as? [String: Any] else {
+                say("Invalid desktop audio selections.")
+                exit(2)
+            }
+            audio = object
+        }
+        var held: Flag? = nil
+        switch Flag.raise(options.instance) {
+        case .up(let flag): held = flag
+        case .held:
+            say("Her desktop pet window is already open.")
+            exit(0)
+        case .refused: break                 // she opens all the same, unseen by the web UI's button
+        }
+        let app = NSApplication.shared
+        app.setActivationPolicy(.accessory)
+        let pet = Pet(options: options, base: base, held: held, audio: audio)
+        app.delegate = pet
+        app.run()
+        exit(0)
     }
-    audio = object
 }
-var held: Flag? = nil
-switch Flag.raise(options.instance) {
-case .up(let flag): held = flag
-case .held:
-    say("Her desktop pet window is already open.")
-    exit(0)
-case .refused: break                     // she opens all the same, unseen by the web UI's button
-}
-let app = NSApplication.shared
-app.setActivationPolicy(.accessory)
-let pet = Pet(options: options, base: base, held: held, audio: audio)
-app.delegate = pet
-app.run()
