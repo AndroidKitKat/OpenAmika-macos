@@ -36,6 +36,8 @@ The bridge cannot be pointed at a hosted API, and it has nothing to do with API 
    envs\brain\Scripts\python.exe contrib\ollama-bridge\ollama_bridge.py --backend http://127.0.0.1:8000/v1
    ```
 
+   On macOS: `envs/brain/bin/python contrib/ollama-bridge/ollama_bridge.py --backend http://127.0.0.1:8000/v1`.
+
    It prints the models it found and its own address, `http://127.0.0.1:11435` unless you pass `--listen`.
 3. On OpenAmika's Setup page, under **Brain**, choose **Ollama**, put the bridge's address in **Ollama server**,
    press **Detect models**, pick the model and press **Use this model**. The status line then reads

@@ -79,6 +79,12 @@ research, a browser, a terminal, files. Tested with Hermes Agent 0.22.4 and 0.22
    gateway`. Keep `HERMES_PROVIDER` and `HERMES_MODEL` equal to what you chose in step 2: they only price her cost
    estimate.
 
+   **On macOS** Hermes installs into `~/.hermes` with `hermes` on the PATH, and its key is in `~/.hermes/.env`
+   (the launcher's `hermes key` check looks there). Set the entry's autostart to
+   `{"command": "hermes", "args": ["gateway"], "cwd": "$HOME/.hermes"}`: `$NAME` and `%NAME%` both expand on a Mac
+   (a `~` does not). A Windows path such as
+   `%LOCALAPPDATA%/hermes/bin/hermes.exe` names a file a Mac does not have, and `launch.py --check` says so.
+
 ### Set up nanoMuse
 
 [nanoMuse](https://github.com/nano-muse/nanoMuse) is an open-source personal agent (GPL-3.0-or-later; you install
