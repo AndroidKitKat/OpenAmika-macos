@@ -782,6 +782,58 @@ def install_eos_floor(min_tokens: int) -> str:
     return f"{min_tokens} tokens"
 
 
+def g2pw_mapped_model(src: Path, cache_dir: Path) -> Path:
+    """A copy of G2PW's ONNX model (``src``) with its weights in a file next to it, which ONNX Runtime memory-maps
+    instead of copying: its session holds 424 MB instead of 1261 MB (the 606 MB of weights become clean file pages
+    that do not count toward the footprint), at the same speed and with bit-identical outputs. Written once (under a
+    second) with ONNX Runtime alone, keyed by the source file."""
+    import onnxruntime
+    st = src.stat()
+    out = cache_dir / f"g2pw-{hashlib.sha1(f'{src.resolve()}|{st.st_size}|{st.st_mtime_ns}'.encode()).hexdigest()[:12]}"
+    model = out / "g2pW.onnx"
+    if model.is_file() and (out / "g2pW.onnx.data").is_file():
+        return model
+    tmp = out.with_name(out.name + ".partial")
+    shutil.rmtree(tmp, ignore_errors=True)
+    tmp.mkdir(parents=True)
+    so = onnxruntime.SessionOptions()
+    so.graph_optimization_level = onnxruntime.GraphOptimizationLevel.ORT_ENABLE_BASIC   # no machine-specific fusions
+    so.optimized_model_filepath = str(tmp / model.name)
+    so.add_session_config_entry("session.optimized_model_external_initializers_file_name", "g2pW.onnx.data")
+    so.add_session_config_entry("session.optimized_model_external_initializers_min_size_in_bytes", "1024")
+    onnxruntime.InferenceSession(str(src), sess_options=so, providers=["CPUExecutionProvider"])
+    shutil.rmtree(out, ignore_errors=True)
+    os.replace(tmp, out)
+    return model
+
+
+def install_g2pw_mapped(cache_dir: Path) -> str:
+    """Have upstream's G2PW (Chinese polyphone model) load g2pw_mapped_model's copy: its session is built from the
+    path upstream's _find_first_existing_file returns, so that lookup answers with the copy. Falls back to the
+    original file when the copy cannot be made. Returns a note for /api/health."""
+    try:
+        from text.g2pw import onnx_api
+        find = onnx_api._find_first_existing_file
+    except Exception as e:  # noqa: BLE001  (another upstream version)
+        return f"not installed ({type(e).__name__})"
+    if getattr(find, "_mapped", False):
+        return "mapped"
+
+    def mapped(*paths: str) -> str:
+        path = find(*paths)
+        if Path(path).name.lower() != "g2pw.onnx":
+            return path
+        try:
+            return str(g2pw_mapped_model(Path(path), cache_dir))
+        except Exception as e:  # noqa: BLE001
+            LOG.warning("G2PW's weights could not be memory-mapped (%s: %s); loading them whole", type(e).__name__, e)
+            return path
+
+    mapped._mapped = True
+    onnx_api._find_first_existing_file = mapped
+    return "mapped"
+
+
 def install_ref_limit(max_s: float) -> tuple[float, str]:
     """Let upstream take reference clips up to ``max_s`` seconds. TTS._set_prompt_semantic rejects a clip outside
     3-10 s (48000-160000 samples at 16 kHz); the same method, compiled from its own source with the upper bound
@@ -1085,6 +1137,8 @@ class VoiceEngine:
         LOG.info("torch %s, device %s%s, %s%s", torch.__version__, self.device, f" ({self.gpu})" if self.gpu else "",
                  "fp16" if self.half else "fp32",
                  f", torch modules on {self.torch_device}" if self.torch_device != self.device else "")
+        if self.device == "mps":
+            self.notes["g2pw_weights"] = install_g2pw_mapped(self.args.cache_dir.resolve())
         with _Quiet(self.args.verbose) as q:
             try:
                 from TTS_infer_pack.TTS import TTS, TTS_Config  # noqa: F401  (upstream)
