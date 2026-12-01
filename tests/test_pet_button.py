@@ -1,9 +1,10 @@
-"""The Use page's "Desktop pet" button: speech/pet_window.py (who may ask, which Python, the two Windows events, open /
-close / install), speech/api.py's /api/pet routes and the socket's "she is in her window" answer, pet.py's side of the
+"""The Use page's "Desktop pet" button: speech/pet_window.py (who may ask, which Python, the two flags, open / close /
+install), speech/api.py's /api/pet routes and the socket's "she is in her window" answer, pet.py's side of the
 hand-over, and what ships with it.
 
-Offline and windowless: no pywebview, no WebView2, no server. Her window's process is played by a small stub script
-that makes (or does not make) the two named events with pet.py's own helpers.
+Offline and windowless: no pywebview, no web view, no server. Her window's process is played by a small stub script
+that raises (or does not raise) the two flags: on Windows named events, with pet.py's own helpers; on macOS locked
+files, as her native window holds them (tests/test_pet_macos.py runs that window itself).
 """
 import ast
 import asyncio
@@ -25,6 +26,7 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 WINDOWS = os.name == "nt"
+MACOS = sys.platform == "darwin"
 ME = str(Path(sys.executable))
 
 
@@ -39,9 +41,26 @@ pet = _load("openamika_pet_for_button", ROOT / "pet.py")
 pw = _load("openamika_pet_window", ROOT / "speech" / "pet_window.py")
 
 
-def fresh_name():
-    """An event name of this test's own: never the real window's."""
-    return r"Local\OpenAmika-pet-test-" + uuid.uuid4().hex[:16]
+def fresh_name(test=None):
+    """A flag name of this test's own: never the real window's. On macOS its two files go when the test ends."""
+    name = r"Local\OpenAmika-pet-test-" + uuid.uuid4().hex[:16]
+    if test is not None and MACOS:
+        for flag in (name, name + pw.READY):
+            test.addCleanup(pw.flag_path(flag).unlink, missing_ok=True)
+    return name
+
+
+def hold(name):
+    """Her window's flag, held by this process as her window holds it. Returns what drops it again."""
+    if WINDOWS:
+        handle, _ = pet.claim_instance(name)
+        return lambda: pet.release([handle])
+    import fcntl
+    path = pw.flag_path(name)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    return lambda: os.close(fd)
 
 
 class WhoMayAskTests(unittest.TestCase):
@@ -85,7 +104,7 @@ class WhichPythonTests(unittest.TestCase):
     def test_without_the_launcher_settings_then_the_default(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            default = root / "envs" / "brain" / "Scripts" / "python.exe"
+            default = root / "envs" / "brain" / ("Scripts/python.exe" if WINDOWS else "bin/python")
             self.assertEqual(pw.pet_python({}, root=root), default)                    # no settings.json
             (root / "settings.json").write_text("\ufeff" + json.dumps({"brain_python": "py311/python.exe"}), "utf-8")
             self.assertEqual(pw.pet_python({}, root=root), root / "py311" / "python.exe")   # a BOM, as Notepad saves
@@ -112,7 +131,9 @@ class WhichPythonTests(unittest.TestCase):
             self.assertFalse(pw.has_pywebview("py.exe"))                 # a fresh no is not asked again at once
             self.assertEqual(len(asked), 1)
             self.assertEqual(asked[0][:2], ["py.exe", "-c"])
-            self.assertIn('find_spec("webview")', asked[0][2])
+            self.assertEqual(asked[0][2], pw.FLAGS.check)
+            if WINDOWS:
+                self.assertIn('find_spec("webview")', asked[0][2])
             self.assertTrue(pw.has_pywebview("py.exe", fresh=True))      # after the install
             self.assertTrue(pw.has_pywebview("py.exe"))
             self.assertEqual(len(asked), 2)
@@ -198,15 +219,25 @@ class HandoverTests(unittest.TestCase):
 
 
 class OtherSystemsTests(unittest.TestCase):
-    def test_windows_only_and_harmless_elsewhere(self):
-        with mock.patch.object(pw, "os", SimpleNamespace(name="posix")):
+    def test_her_two_desktops(self):
+        self.assertEqual(pw.SUPPORTED, sys.platform in ("win32", "darwin"))
+        self.assertIs(pw.FLAGS, {"win32": pw._Windows, "darwin": pw._MacOS}.get(sys.platform))
+
+    def test_on_macos_installed_means_her_native_window_is_built(self):
+        answer = subprocess.run([sys.executable, "-c", pw._MacOS.check], capture_output=True).returncode
+        self.assertEqual(answer == 0, pw.HOST_BINARY.is_file())
+        self.assertEqual(pw.HOST_APP, pet.HOST_APP)                      # the gateway and pet.py look in one place
+        self.assertEqual(pw._MacOS.install_command("py", "req"), ["py", str(ROOT / "scripts" / "build_pet_macos.py")])
+
+    def test_harmless_elsewhere(self):
+        with mock.patch.object(pw, "SUPPORTED", False):
             self.assertFalse(pw.running("anything"))
             self.assertEqual(pw.start("http://localhost:53000")["code"], "unsupported")
             self.assertEqual(pw.install()["code"], "unsupported")
             self.assertEqual(pw.close(), {"ok": True, "was_running": False})
 
 
-@unittest.skipUnless(WINDOWS, "her desktop window is Windows-only")
+@unittest.skipUnless(WINDOWS, "pet.py's named events are Windows internals (macOS: tests/test_pet_macos.py)")
 class EventTests(unittest.TestCase):
     def setUp(self):
         self.name, self.handles = fresh_name(), []
@@ -284,7 +315,6 @@ class EventTests(unittest.TestCase):
 
 STUB = r'''
 import importlib.util, json, os, sys, time
-from ctypes import wintypes
 
 spec = importlib.util.spec_from_file_location("pet_for_stub", os.environ["PET_STUB_PET"])
 pet = importlib.util.module_from_spec(spec)
@@ -302,22 +332,49 @@ if mode == "crash":
 if mode == "never":
     time.sleep(60)
     sys.exit(0)
-held, already = pet.claim_instance(name)
-if already:
-    print("Her desktop pet window is already open.")
-    sys.exit(0)
-ready = None if mode == "slow" else pet.page_alive(name)
-if mode == "deaf":
-    time.sleep(60)                               # does not listen to "close now"
-else:
-    pet._kernel32().WaitForMultipleObjects(1, (wintypes.HANDLE * 1)(held), False, 60000)
-pet.release([held, ready])
+if sys.platform == "win32":
+    from ctypes import wintypes
+    held, already = pet.claim_instance(name)
+    if already:
+        print("Her desktop pet window is already open.")
+        sys.exit(0)
+    ready = None if mode == "slow" else pet.page_alive(name)
+    if mode == "deaf":
+        time.sleep(60)                           # does not listen to "close now"
+    else:
+        pet._kernel32().WaitForMultipleObjects(1, (wintypes.HANDLE * 1)(held), False, 60000)
+    pet.release([held, ready])
+else:                                            # macOS: as pet-macos/ holds its flags
+    import fcntl, select
+
+    def raise_flag(path):
+        fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            os.close(fd)
+            return None
+        os.ftruncate(fd, 0)
+        return fd
+
+    held = raise_flag(os.environ["PET_STUB_FLAG"])
+    if held is None:
+        print("Her desktop pet window is already open.")
+        sys.exit(0)
+    ready = None if mode == "slow" else raise_flag(os.environ["PET_STUB_READY_FLAG"])
+    if mode == "deaf":
+        time.sleep(60)                           # does not listen to "close now"
+    else:
+        queue = select.kqueue()
+        queue.control([select.kevent(held, select.KQ_FILTER_VNODE, select.KQ_EV_ADD | select.KQ_EV_CLEAR,
+                                     select.KQ_NOTE_WRITE | select.KQ_NOTE_EXTEND)], 0)
+        queue.control(None, 1, 60)
 '''
 
 
-@unittest.skipUnless(WINDOWS, "her desktop window is Windows-only")
+@unittest.skipUnless(pw.SUPPORTED, "her desktop window is for Windows and macOS")
 class StartTests(unittest.TestCase):
-    """pet_window.start() and close() against a stub of her window (this Python, no pywebview)."""
+    """pet_window.start() and close() against a stub of her window (this Python, no window)."""
 
     def setUp(self):
         folder = tempfile.TemporaryDirectory(prefix="pet-button-", ignore_cleanup_errors=True)
@@ -325,7 +382,7 @@ class StartTests(unittest.TestCase):
         self.tmp = Path(folder.name)
         self.stub, self.seen_path, self.log = self.tmp / "stub.py", self.tmp / "seen.json", self.tmp / "pet.log"
         self.stub.write_text(STUB, "utf-8")
-        self.name = fresh_name()
+        self.name = fresh_name(self)
         pw.forget_pywebview()
         pw._installed[ME] = (True, time.monotonic())
         pw._child = None
@@ -340,7 +397,8 @@ class StartTests(unittest.TestCase):
 
     def start(self, mode, wait=30.0, **options):
         env = {"PET_STUB_MODE": mode, "PET_STUB_EVENT": self.name, "PET_STUB_SEEN": str(self.seen_path),
-               "PET_STUB_PET": str(ROOT / "pet.py"), "PYTHONDONTWRITEBYTECODE": "1"}
+               "PET_STUB_PET": str(ROOT / "pet.py"), "PYTHONDONTWRITEBYTECODE": "1",
+               "PET_STUB_FLAG": str(pw.flag_path(self.name)), "PET_STUB_READY_FLAG": str(pw.flag_path(self.name + pw.READY))}
         with mock.patch.dict(os.environ, env):
             return pw.start("http://localhost:53000", python=ME, script=self.stub, name=self.name, wait=wait,
                             log=self.log, **options)
@@ -434,8 +492,7 @@ class StartTests(unittest.TestCase):
             pw._installed[ME] = (False, time.monotonic())
             self.assertEqual(self.start("opens")["code"], "not_installed")
             pw._installed[ME] = (True, time.monotonic())
-            handle, _ = pet.claim_instance(self.name)                                 # her window is open already
-            self.addCleanup(pet.release, [handle])
+            self.addCleanup(hold(self.name))                                          # her window is open already
             self.assertEqual(self.start("opens", power=True), {"ok": True, "already": True})
 
 
@@ -455,9 +512,10 @@ class Pip:
         return SimpleNamespace(returncode=self.code)
 
 
-@unittest.skipUnless(WINDOWS, "her desktop window is Windows-only")
+@unittest.skipUnless(pw.SUPPORTED, "her desktop window is for Windows and macOS")
 class InstallTests(unittest.TestCase):
-    """The page's "Install and open": pip into the Python that opens her window (pip itself is played)."""
+    """The page's "Install and open": on Windows pip into the Python that opens her window, on macOS the build of her
+    native window with it (pip and the build are played)."""
 
     def setUp(self):
         folder = tempfile.TemporaryDirectory(prefix="pet-install-", ignore_cleanup_errors=True)
@@ -478,8 +536,10 @@ class InstallTests(unittest.TestCase):
     def test_one_small_install(self):
         pip = Pip([False, True], output=b"Successfully installed pywebview-6.2.1\n")
         self.assertEqual(self.install(pip), {"ok": True})
-        self.assertEqual(pip.commands[1], [ME, "-m", "pip", "install", "--disable-pip-version-check", "--no-input",
-                                           "-r", str(ROOT / "brain" / "requirements-pet.txt")])
+        expected = ([ME, "-m", "pip", "install", "--disable-pip-version-check", "--no-input",
+                     "-r", str(ROOT / "brain" / "requirements-pet.txt")] if WINDOWS
+                    else [ME, str(ROOT / "scripts" / "build_pet_macos.py")])
+        self.assertEqual(pip.commands[1], expected)
         self.assertIn("Successfully installed", self.log.read_text("utf-8"))
         self.assertEqual(pw._installed[ME][0], True)                     # kept: the button opens her at once
 
@@ -496,11 +556,13 @@ class InstallTests(unittest.TestCase):
         self.assertEqual(self.failed(Pip([False], code=1, output=b"no network\n")),
                          "no network The full output is in logs/pet-install.log.")
         self.assertEqual(self.failed(Pip([False], code=7)),
-                         "pip stopped with code 7. The full output is in logs/pet-install.log.")
+                         f"{pw.FLAGS.installer} stopped with code 7. The full output is in logs/pet-install.log.")
 
     def test_installed_is_only_true_when_her_python_can_load_it(self):
         self.assertEqual(self.failed(Pip([False, False], output=b"Successfully installed something\n")),
-                         "pip finished, but that Python still cannot load pywebview. See logs/pet-install.log.")
+                         f"{pw.FLAGS.installer} finished, but {pw.FLAGS.missing}. See logs/pet-install.log.")
+        if WINDOWS:
+            self.assertEqual(pw.FLAGS.missing, "that Python still cannot load pywebview")
 
     def test_too_slow_or_not_startable(self):
         self.assertEqual(self.failed(Pip([False], error=subprocess.TimeoutExpired("pip", 600))),
