@@ -16,7 +16,7 @@ file, and puts a forward in its place that calls the Core ML model. An input of 
 of over 30 s) runs in overlapping windows (windowed: 128-134 dB above the difference to one pass, in fp32), so it
 stays on the GPU: on the CPU, where upstream's torch modules run on Apple Silicon, the generator is 2.5 times slower.
 Upstream's generator itself is needed only for inputs TTS.run never makes for these voices (a batch of more than one,
-no speaker conditioning, under MIN_FRAMES frames), so its weights (258 MB with weight norm's computed copies) are let
+no speaker conditioning), so its weights (258 MB with weight norm's computed copies) are let
 go and read back from the voice's file the first time such an input comes.
 """
 from __future__ import annotations
@@ -32,7 +32,15 @@ import numpy as np
 
 import coremltools as ct
 
-MIN_FRAMES, MAX_FRAMES = 16, 1500    # 50 frames per second: up to 30 s of audio in one call
+# The model takes a fixed set of input lengths (EnumeratedShapes): every length from MIN_FRAMES to 2 * STEP - 1 frames
+# and the multiples of STEP up to MAX_FRAMES. A model with a flexible length (RangeDim) aborted the process at random on
+# macOS 27 (MPSGraph: "invalid axis: <garbage>" for an expand_dims, then "shape for TensorData is not static"): 7 of 10
+# fresh processes predicting 15 random lengths, and 22 of 30 starts of the voice server. Any other length is run as
+# two of these (exact): no input is padded, which would change the last ~40 ms of speech (to 38 dB in fp32).
+MIN_FRAMES, STEP, MAX_FRAMES = 16, 32, 1504     # 50 frames per second: up to 30 s of audio in one call
+EDGE = 16            # frames kept clear of a cut on each side: 128 dB above the difference to one pass, in fp32
+LENGTHS = list(range(MIN_FRAMES, 2 * STEP)) + list(range(2 * STEP, MAX_FRAMES + 1, STEP))
+SHAPES = f"enumerated-{MIN_FRAMES}-{STEP}-{MAX_FRAMES}"      # the shape layout, part of the cache key
 CONTEXT = 64                         # frames of context on each side of a window over longer inputs (windowed)
 
 
@@ -45,7 +53,7 @@ def install(vits_model: Any, cache_dir: Path, weights: Path) -> str:
         return "torch (this generator has no speaker conditioning)"
     channels, gin = int(dec.conv_pre.in_channels), int(dec.cond.in_channels)
     st = weights.stat()
-    key = hashlib.sha1(f"{weights.resolve()}|{st.st_size}|{st.st_mtime_ns}".encode()).hexdigest()[:12]
+    key = hashlib.sha1(f"{weights.resolve()}|{st.st_size}|{st.st_mtime_ns}|{SHAPES}".encode()).hexdigest()[:12]
     path = cache_dir / f"generator-{key}.mlpackage"
     if path.is_dir():
         how = "cached"
@@ -74,8 +82,9 @@ def install(vits_model: Any, cache_dir: Path, weights: Path) -> str:
             traced = torch.jit.trace(Generator(), (torch.zeros(1, channels, 200), torch.zeros(1, gin, 1)))
         model = ct.convert(traced, convert_to="mlprogram", minimum_deployment_target=ct.target.macOS14,
                            compute_units=ct.ComputeUnit.CPU_AND_GPU,
-                           inputs=[ct.TensorType(name="x", shape=(1, channels, ct.RangeDim(MIN_FRAMES, MAX_FRAMES,
-                                                                                          default=200))),
+                           inputs=[ct.TensorType(name="x", shape=ct.EnumeratedShapes(
+                                       shapes=[(1, channels, n) for n in LENGTHS],
+                                       default=(1, channels, 8 * STEP))),
                                    ct.TensorType(name="g", shape=(1, gin, 1))])
         cache_dir.mkdir(parents=True, exist_ok=True)
         tmp = path.with_name("partial-" + path.name)        # Core ML insists on the .mlpackage extension
@@ -89,7 +98,8 @@ def install(vits_model: Any, cache_dir: Path, weights: Path) -> str:
     torch_forward = dec.forward
 
     def run(x: np.ndarray, g: np.ndarray) -> np.ndarray:
-        return np.asarray(model.predict({"x": x, "g": g})[out], dtype=np.float32)
+        return exact(lambda a: np.asarray(model.predict({"x": np.ascontiguousarray(a), "g": g})[out], dtype=np.float32),
+                     x)
 
     # upstream's generator weights (129 MB in fp32) are needed only for inputs the Core ML model does not take, which
     # TTS.run never makes for a voice with speaker conditioning: they are let go and read back from the file if asked
@@ -119,6 +129,19 @@ def install(vits_model: Any, cache_dir: Path, weights: Path) -> str:
     return f"coreml {ct.__version__} ({how})"
 
 
+def exact(predict: Any, x: np.ndarray) -> np.ndarray:
+    """``predict`` (a model that takes LENGTHS only) over MIN_FRAMES..MAX_FRAMES frames of any length: a length it
+    does not take is run as its largest multiple of STEP and, for the rest, the last (rest + 2 * EDGE) frames; each
+    part's output is kept EDGE frames away from where that part was cut out of the input."""
+    n = x.shape[2]
+    if n < 2 * STEP or n % STEP == 0:
+        return predict(x)
+    a = n // STEP * STEP
+    head, tail = predict(x[:, :, :a]), predict(x[:, :, a - 2 * EDGE:])
+    hop = head.shape[-1] // a                       # output samples per frame
+    return np.concatenate([head[..., :(a - EDGE) * hop], tail[..., EDGE * hop:]], axis=-1)
+
+
 def windowed(run: Any, x: np.ndarray, g: np.ndarray, size: int = MAX_FRAMES, context: int = CONTEXT) -> np.ndarray:
     """The generator over more than ``size`` frames: windows of at most ``size`` frames, each with ``context`` frames of
     its neighbours on both sides, of which only the middle part is kept. The generator is convolutional, so with
@@ -129,8 +152,6 @@ def windowed(run: Any, x: np.ndarray, g: np.ndarray, size: int = MAX_FRAMES, con
     for start in range(0, n, step):
         stop = min(n, start + step)
         lo, hi = max(0, start - context), min(n, stop + context)
-        if hi - lo < MIN_FRAMES:
-            lo = max(0, hi - MIN_FRAMES)
         y = run(np.ascontiguousarray(x[:, :, lo:hi]), g)
         hop = hop or y.shape[-1] // (hi - lo)       # output samples per frame
         parts.append(y[..., (start - lo) * hop:(stop - lo) * hop])
