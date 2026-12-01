@@ -42,9 +42,37 @@ def test_a_bind_tells_free_from_in_use():
     assert launch.bind_state(port) == ""
 
 
+@pytest.mark.skipif(launch.os.name == "nt", reason="TIME_WAIT blocks a plain bind on macOS and Linux only")
+def test_a_server_that_just_stopped_leaves_its_port_free():
+    # stop, then start at once (the app's Restart): the server closed its connections first, so they wait in
+    # TIME_WAIT on its port; her servers bind with SO_REUSEADDR and start, so the pre-flight must not call it in use
+    with socket.socket() as server:
+        server.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        server.bind(("127.0.0.1", 0))
+        server.listen()
+        port = server.getsockname()[1]
+        client = socket.create_connection(("127.0.0.1", port))
+        accepted, _ = server.accept()
+        accepted.close()                               # the server side closes first: its end goes to TIME_WAIT
+        client.recv(1)
+        client.close()
+    with socket.socket() as plain:
+        with pytest.raises(OSError):
+            plain.bind(("127.0.0.1", port))            # what the pre-flight used to see
+    assert launch.bind_state(port) == ""
+    with socket.socket() as holder:                    # a program that listens there is still found
+        holder.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        holder.bind(("127.0.0.1", port))
+        holder.listen()
+        assert launch.bind_state(port) == "in use"
+
+
 def test_windows_refusal_10013_is_a_reserved_port(monkeypatch):
     class Refused:
         def __init__(self, *args):
+            pass
+
+        def setsockopt(self, *args):
             pass
 
         def bind(self, address):

@@ -149,10 +149,15 @@ def port_open(port, host='127.0.0.1', timeout=0.5):
 
 
 def bind_state(port, host='127.0.0.1'):
-    """'' when a server could bind the port right now (a plain bind, as hers do), 'reserved' when Windows refuses it
+    """'' when a server could bind the port right now (a bind like hers), 'reserved' when Windows refuses it
     (WinError 10013: the port lies in a range Windows keeps for Hyper-V, WSL2 or Docker Desktop), 'in use' when a
-    program holds it, else the error. A connect cannot tell a reserved port from a free one: nothing answers on either."""
+    program holds it, else the error. A connect cannot tell a reserved port from a free one: nothing answers on either.
+    On macOS and Linux the bind sets SO_REUSEADDR, as her servers do: a port whose server stopped a moment ago keeps
+    its closed connections (TIME_WAIT, ~30 s) and a plain bind would call it "in use" on a stop-then-start; a program
+    that listens on it is still found. (On Windows SO_REUSEADDR would bind over a listener, so the bind stays plain.)"""
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    if os.name != 'nt':
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     try:
         sock.bind((host, int(port)))
         return ''
