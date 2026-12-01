@@ -255,3 +255,36 @@ def test_a_local_model_that_does_not_fit_the_gpu_is_named(checkout):
     assert launch.brain_caveat(report).startswith('the model does not fit')
     ollama_roles(checkout, 17.4, base='http://192.168.1.20:11434')     # Ollama on another PC: not this GPU
     assert launch.model_fit_check(False) is None
+
+
+def test_on_a_mac_her_own_parts_and_macos_share_the_unified_memory(checkout):
+    mac16 = [{'name': 'Apple M1 GPU', 'driver': 'Metal', 'total_mb': 16384, 'unified': True}]
+    ollama_roles(checkout, 4.0)
+    level, detail = launch.model_fit_check(False, gpus=mac16)     # 4 + 1.5 + her 7.7 + macOS 3 > 16
+    assert level == 'warn' and "in this Mac's 16 GB" in detail and 'macOS swaps' in detail
+    ollama_roles(checkout, 3.0)
+    assert launch.model_fit_check(False, gpus=mac16)[0] == 'ok'    # 3 + 1.5 + 7.7 + 3 = 15.2
+    assert launch.model_fit_check(True, gpus=mac16)[0] == 'warn'   # her eyes add 2.2
+    ollama_roles(checkout, 17.4)
+    level, detail = launch.model_fit_check(True, gpus=[{**mac16[0], 'total_mb': 65536}])
+    assert level == 'ok' and '~9.9 GB' in detail
+
+
+def test_diagnose_names_the_apple_gpu_and_where_each_part_runs(checkout, monkeypatch):
+    monkeypatch.setattr(launch, 'gpu_info', lambda: [{'name': 'Apple M1 GPU', 'driver': 'Metal, macOS 27.0',
+                                                      'total_mb': 16384, 'unified': True}])
+    cfg = {**ports_cfg(), 'speech_device': 'mlx', 'tts_url': f'http://127.0.0.1:{free_port()}'}
+    emb = {'port': free_port(), 'device': 'mps'}
+    vis = {'port': free_port(), 'device': 'mlx'}
+    speech = {'/health': {'status': 'ok', 'device': 'mlx', 'accelerated': True, 'gpu_name': 'Apple GPU (MLX)'}}
+    voice = {'/api/health': {'ok': True, 'device': 'mps', 'gpu': 'Apple M1', 'gpt_runtime': 'mlx',
+                             'sovits_runtime': 'coreml'}}
+    tts_port = int(cfg['tts_url'].rsplit(':', 1)[1])
+    with stand_in(cfg['chat_port'], speech, []), stand_in(tts_port, voice, []):
+        system = launch.system_report(cfg, emb, vis)
+    assert 'gpu: Apple M1 GPU · Metal, macOS 27.0 · 16384 MB of unified memory' in system
+    assert 'runtime speech recognition: mlx (Apple GPU (MLX)) (running)' in system
+    assert 'runtime her voice: mps (Apple M1), GPT stage on mlx, waveform generator on coreml (running)' in system
+    assert 'runtime memory (embedder): not running, settings.json asks for mps' in system
+    assert 'runtime vision (her eyes): not running, settings.json asks for mlx' in system
+    assert 'runtime vision (her eyes): off in settings.json' in launch.system_report(cfg, emb, None)

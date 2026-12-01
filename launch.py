@@ -424,6 +424,9 @@ class WindowsHost:
     def kill_tree(self, pid):
         subprocess.run(['taskkill', '/PID', str(pid), '/T', '/F'], capture_output=True, creationflags=NO_WINDOW)
 
+    def gpus(self):
+        return nvidia_gpus()
+
     def serial_dongle(self):
         script = ("$p = Get-CimInstance Win32_SerialPort -EA SilentlyContinue | Where-Object { $_.PNPDeviceID -like 'USB\\VID_10C4&PID_EA60*' } | Select-Object -First 1;"
                   "if ($p) { 'PORT ' + $p.DeviceID } else { $d = Get-PnpDevice -PresentOnly -EA SilentlyContinue | Where-Object { $_.InstanceId -like 'USB\\VID_10C4&PID_EA60*' } | Select-Object -First 1;"
@@ -612,6 +615,18 @@ class PosixHost:
                     os.kill(p, signal.SIGKILL)
                 except OSError:
                     pass
+
+    def gpus(self):
+        """On Apple Silicon one GPU that shares the Mac's memory with everything else: its size is the Mac's memory
+        (sysctl hw.memsize), and 'unified' says so. Elsewhere (Linux) nvidia-smi's."""
+        if sys.platform != 'darwin' or platform.machine() != 'arm64':
+            return nvidia_gpus()
+        memsize = self._run(['sysctl', '-n', 'hw.memsize'], timeout=10).strip()
+        if not memsize.isdigit():
+            return []
+        chip = self._run(['sysctl', '-n', 'machdep.cpu.brand_string'], timeout=10).strip() or 'Apple Silicon'
+        return [{'name': f'{chip} GPU', 'driver': f'Metal, macOS {platform.mac_ver()[0]}',
+                 'total_mb': int(memsize) >> 20, 'unified': True}]
 
     def serial_dongle(self):
         """The Zigbee dongle (Silicon Labs CP210x, USB 10C4:EA60) by its USB ids, through pyserial."""
@@ -850,6 +865,12 @@ def ollama_checks():
 
 
 def gpu_info():
+    """[{name, driver, total_mb, ...}] for each GPU this machine has (HOST.gpus): NVIDIA's (nvidia-smi, with used_mb and
+    free_mb), or an Apple Silicon GPU with 'unified': True, whose memory is the Mac's own; [] without one."""
+    return HOST.gpus()
+
+
+def nvidia_gpus():
     """[{name, driver, total_mb, used_mb, free_mb}] for each NVIDIA GPU (nvidia-smi); [] without one."""
     try:
         out = subprocess.run(['nvidia-smi', '--query-gpu=name,driver_version,memory.total,memory.used,memory.free',
@@ -870,9 +891,12 @@ def gpu_info():
     return gpus
 
 
-# Her own parts on the GPU (speech recognition, the embedder, her voice) and what her eyes (vision) add, in GB: the
-# README's hardware table. A local model has to fit next to them.
+# Her own parts (speech recognition, the embedder, her voice) and what her eyes (vision) add, in GB; a local model has
+# to fit next to them. On an NVIDIA card: the README's hardware table. On Apple Silicon they share the Mac's memory
+# (measured on an M1 with 16 GB, everything loaded: ears 1.4 on MLX, memory 1.8 on Metal, voice about 4.5, eyes 2.2
+# on MLX), and macOS with the apps beside her keeps some of it too: MACOS_GB, an estimate.
 HER_GPU_GB, HER_EYES_GB = 6.0, 4.0
+HER_MAC_GB, HER_MAC_EYES_GB, MACOS_GB = 7.7, 2.2, 3.0
 
 
 def model_fit_check(vision_on, gpus=None):
@@ -892,9 +916,18 @@ def model_fit_check(vision_on, gpus=None):
     gpus = gpu_info() if gpus is None else gpus
     if not known or not gpus:
         return None
-    total = max(g['total_mb'] for g in gpus) / 1024
-    mine = HER_GPU_GB + (HER_EYES_GB if vision_on else 0.0)
+    gpu = max(gpus, key=lambda g: g['total_mb'])
+    total = gpu['total_mb'] / 1024
     name, size = max(known.items(), key=lambda item: item[1])
+    if gpu.get('unified'):          # Apple Silicon: the model, her parts and macOS share the Mac's memory
+        mine = HER_MAC_GB + (HER_MAC_EYES_GB if vision_on else 0.0)
+        where = f"next to her own parts (~{mine:g} GB) and macOS (~{MACOS_GB:g} GB) in this Mac's {total:.0f} GB"
+        if size + 1.5 + mine + MACOS_GB <= total:
+            return 'ok', f'{name} ({size:g} GB) fits {where}'
+        return 'warn', (f'{name} ({size:g} GB) does not fit {where}: macOS swaps to disk, and she answers very slowly '
+                        'or not at all — use OpenRouter (Setup → Brain), or Ollama on a computer with more memory (its '
+                        'address on Setup → Brain)')
+    mine = HER_GPU_GB + (HER_EYES_GB if vision_on else 0.0)
     if size + 1.5 + mine <= total:
         return 'ok', f'{name} ({size:g} GB) fits next to her own parts (~{mine:g} GB) on this {total:.0f} GB GPU'
     return 'warn', (f'{name} ({size:g} GB) does not fit next to her own parts (~{mine:g} GB) on this {total:.0f} GB GPU: '
@@ -2255,6 +2288,32 @@ def run_python(python, code, timeout=120):
     return (lines[0] if result.returncode == 0 else lines[-1]) if lines else '?'
 
 
+def service_runtimes(cfg, emb, vis):
+    """'runtime <part>: ...' for her ears, memory, eyes and voice: the device and runtime each one reports on its health
+    URL while she runs (CUDA, Metal, MLX, Core ML, the CPU), else the device settings.json asks for."""
+    parts = [('speech recognition', f"http://127.0.0.1:{cfg.get('chat_port', 53000)}/health", cfg.get('speech_device')),
+             ('memory (embedder)', emb and f"http://127.0.0.1:{emb.get('port')}/health", (emb or {}).get('device')),
+             ('vision (her eyes)', vis and f"http://127.0.0.1:{vis.get('port')}/api/health", (vis or {}).get('device')),
+             ('her voice', cfg.get('tts_url') and cfg['tts_url'].rstrip('/') + '/api/health', None)]
+    lines = []
+    for part, url, wanted in parts:
+        if not url:
+            lines.append(f'runtime {part}: off in settings.json')
+            continue
+        health = http_json(url, timeout=2)
+        if not isinstance(health, dict) or not health.get('device'):
+            asked = f', settings.json asks for {wanted}' if wanted else ''
+            lines.append(f'runtime {part}: not running{asked}')
+            continue
+        gpu = health.get('gpu_name') or health.get('gpu')
+        stages = [f'{stage} on {health[key]}' for key, stage in (('gpt_runtime', 'GPT stage'),
+                                                                   ('sovits_runtime', 'waveform generator'))
+                  if health.get(key)]
+        lines.append(f"runtime {part}: {health['device']}" + (f' ({gpu})' if gpu else '')
+                     + ''.join(f', {stage}' for stage in stages) + ' (running)')
+    return lines
+
+
 def system_report(cfg, emb, vis):
     """Python and driver versions, the GPUs and their memory, free disk, the models she runs on (no secrets)."""
     lines = [f'{APP} diagnose {datetime.now().isoformat(timespec="seconds")}', f'folder: {ROOT}',
@@ -2272,13 +2331,19 @@ def system_report(cfg, emb, vis):
             lines.append(f'{label}: {run_python(holder[key], "import sys; print(sys.version.split()[0])")} ({holder[key]})')
     if cfg.get('speech_python'):
         lines.append('speech torch: ' + run_python(cfg['speech_python'], 'import torch; print(torch.__version__, "cuda",'
-                                                    ' torch.version.cuda, "available", torch.cuda.is_available())'))
+                                                    ' torch.version.cuda, "available", torch.cuda.is_available(), "mps",'
+                                                    ' torch.backends.mps.is_available())'))
     gpus = gpu_info()
     for gpu in gpus:
-        lines.append(f"gpu: {gpu['name']} · driver {gpu['driver']} · memory {gpu['total_mb']} MB total, "
-                     f"{gpu['used_mb']} MB used, {gpu['free_mb']} MB free")
+        if gpu.get('unified'):
+            lines.append(f"gpu: {gpu['name']} · {gpu['driver']} · {gpu['total_mb']} MB of unified memory, shared "
+                         "with the CPU")
+        else:
+            lines.append(f"gpu: {gpu['name']} · driver {gpu['driver']} · memory {gpu['total_mb']} MB total, "
+                         f"{gpu['used_mb']} MB used, {gpu['free_mb']} MB free")
     if not gpus:
         lines.append('gpu: no NVIDIA GPU answered (nvidia-smi)')
+    lines += service_runtimes(cfg, emb, vis)
     try:
         disk = shutil.disk_usage(ROOT)
         lines.append(f'disk: {disk.free / 2**30:.1f} GB free of {disk.total / 2**30:.1f} GB ({ROOT.anchor})')

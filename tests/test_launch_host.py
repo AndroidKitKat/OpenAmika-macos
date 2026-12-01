@@ -259,3 +259,11 @@ def test_a_relative_launcher_is_taken_from_its_folder_when_the_platform_knows_it
     assert launch.launcher_target("python launch.py") == ""                          # Windows: folder unknown
     assert launch.launcher_target("python launch.py --pet", str(ROOT)) == own        # macOS: its working folder
     assert launch.launcher_target("python launch.py", "") == "?"                     # unreadable: nobody's
+
+
+@pytest.mark.skipif(sys.platform != "darwin" or os.uname().machine != "arm64", reason="an Apple Silicon Mac's GPU")
+def test_an_apple_silicon_gpu_is_the_macs_unified_memory():
+    memsize = int(subprocess.run(["sysctl", "-n", "hw.memsize"], capture_output=True, text=True).stdout)
+    (gpu,) = POSIX.gpus()
+    assert gpu["unified"] is True and gpu["total_mb"] == memsize >> 20
+    assert gpu["name"].startswith("Apple") and gpu["name"].endswith(" GPU") and gpu["driver"].startswith("Metal")
