@@ -88,6 +88,29 @@ def test_the_health_report_carries_the_process_footprint():
         assert mb is None
 
 
+def test_a_reference_clips_speaker_embedding_is_computed_once():
+    """Upstream computes the v2Pro speaker embedding from the same reference clip in every request; the memo computes
+    it once per clip (a clip is one audio tensor in the reference's prompt cache) and again for another clip."""
+    class Clip:                               # stands in for a torch tensor: it takes attributes
+        pass
+
+    class SV:
+        def __init__(self):
+            self.calls = 0
+
+        def compute_embedding3(self, wav):
+            self.calls += 1
+            return ("emb", id(wav))
+
+    sv = SV()
+    assert engine.install_sv_memo(sv) == "once per reference clip"
+    assert engine.install_sv_memo(sv) == "once per reference clip"           # a speaker switch: not wrapped twice
+    a, b = Clip(), Clip()
+    assert sv.compute_embedding3(a) == sv.compute_embedding3(a) == ("emb", id(a))
+    assert sv.compute_embedding3(b) == ("emb", id(b)) and sv.calls == 2
+    assert engine.install_sv_memo(None) == "none"                            # v2 voices have no speaker embedding
+
+
 @pytest.mark.parametrize("package", ["mlx", "coremltools"])
 def test_apple_runtimes_are_installed_on_apple_silicon_only(package):
     from packaging.requirements import Requirement

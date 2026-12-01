@@ -845,6 +845,28 @@ def install_g2pw_mapped(cache_dir: Path) -> str:
     return "mapped"
 
 
+def install_sv_memo(sv_model: Any) -> str:
+    """Compute a reference clip's speaker-verification embedding (v2Pro / v2ProPlus) once. Upstream computes it again
+    in every request from the same clip (TTS.run), 0.47 s each time on an M1's CPU; the clip's audio tensor lives in
+    the reference's prompt cache, so the embedding is kept on that tensor. Returns a note for /api/health."""
+    if sv_model is None:
+        return "none"
+    compute = sv_model.compute_embedding3
+    if getattr(compute, "_memo", False):
+        return "once per reference clip"
+
+    def once(wav: Any) -> Any:
+        emb = getattr(wav, "_openamika_sv_emb", None)
+        if emb is None:
+            emb = compute(wav)
+            wav._openamika_sv_emb = emb       # torch tensors take attributes; it goes when the clip's cache entry goes
+        return emb
+
+    once._memo = True
+    sv_model.compute_embedding3 = once
+    return "once per reference clip"
+
+
 def install_ref_limit(max_s: float) -> tuple[float, str]:
     """Let upstream take reference clips up to ``max_s`` seconds. TTS._set_prompt_semantic rejects a clip outside
     3-10 s (48000-160000 samples at 16 kHz); the same method, compiled from its own source with the upper bound
@@ -1216,6 +1238,7 @@ class VoiceEngine:
         self._install_native("bert_runtime", a.gpt_runtime, "mlx", lambda: install_mlx_bert(self.tts))
         self._install_native("sovits_runtime", a.sovits_runtime, "coreml", lambda: engine_module("coreml_vocoder").install(
             self.tts.vits_model, a.cache_dir.resolve() / "coreml", Path(sovits)))
+        self.notes["sv_embedding"] = install_sv_memo(getattr(self.tts, "sv_model", None))
         self.tts.empty_cache = self._empty_cache
         self.tts.audio_postprocess = self._audio_postprocess
         if "Pro" in version and not getattr(self.tts, "is_v2pro", False):
