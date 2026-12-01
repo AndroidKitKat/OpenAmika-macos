@@ -1,7 +1,7 @@
 #!/bin/sh
 # OpenAmika setup for macOS on Apple Silicon: her brain, her ears (speech recognition), her memory and her eyes, with
-# their models, settings.json and brain/.env, and her desktop pet window (envs/pet/OpenAmika.app, built from pet-macos/
-# when the Xcode Command Line Tools are installed). Her ears and eyes run on the Mac's GPU through MLX, her memory
+# their models, settings.json and brain/.env, and OpenAmika.app (envs/app/OpenAmika.app, built from app-macos/ when the
+# Xcode Command Line Tools are installed; its pet mode is her desktop pet window). Her ears and eyes run on the Mac's GPU through MLX, her memory
 # through PyTorch's Metal backend ("mps"). One step is left after it, and the person runs it: her voice and her Live2D
 # model, from scripts/setup_tts.py, which asks them to accept her license (the summary prints the command).
 #
@@ -10,7 +10,7 @@
 #   bash scripts/setup_macos.sh
 #   bash scripts/setup_macos.sh --cpu           # the CPU instead of the GPU
 #   bash scripts/setup_macos.sh --vision off    # without her camera eyes
-#   bash scripts/setup_macos.sh --check         # what is missing (pet window included); changes nothing; exit 1 then
+#   bash scripts/setup_macos.sh --check         # what is missing (the app included); changes nothing; exit 1 then
 #
 # This script only finds Python 3.11 (else 3.12) and runs scripts/setup_core.py with it (every option above is passed
 # through); that one does the work and ends with a summary: one OK / -- / !! line per part, each !! with its fix.

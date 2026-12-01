@@ -157,7 +157,7 @@ You need a Mac with Apple Silicon (M1 or newer), macOS 14 or newer, 16 GB of mem
 Her ears, memory, eyes and voice run on the Mac's own GPU, so no graphics card is needed.
 
 1. Open **Terminal** (Applications → Utilities). Install Apple's command line tools. They bring Git, and Swift for
-   her desktop window:
+   the OpenAmika app:
 
    ```sh
    xcode-select --install
@@ -179,7 +179,7 @@ Her ears, memory, eyes and voice run on the Mac's own GPU, so no graphics card i
    bash scripts/setup_macos.sh
    ```
 
-   It installs her brain, ears, memory and eyes, and builds her desktop window. You see `OpenAmika setup summary`,
+   It installs her brain, ears, memory and eyes, and builds the OpenAmika app. You see `OpenAmika setup summary`,
    lines that start with `OK`, then `Done. One step is left, and only you can do it`.
 5. Install her voice and her model. It shows her license and asks you to type `yes`. Nobody can accept it for you,
    so the setup in step 4 leaves this command to you:
@@ -188,17 +188,25 @@ Her ears, memory, eyes and voice run on the Mac's own GPU, so no graphics card i
    envs/brain/bin/python scripts/setup_tts.py
    ```
 
-6. Start her. Next time, double-click `Start_OpenAmika.command` in Finder:
+6. Start her: double-click **OpenAmika** in the `envs/app` folder (drag it to Applications or to the Dock if you
+   like), or from Terminal:
 
    ```sh
-   ./Start_OpenAmika.command
+   open envs/app/OpenAmika.app
    ```
 
-   Her page opens at http://localhost:53000 when everything is up, about 33 seconds later. Then do
+   The app checks her installation, shows each of her parts coming up, and shows her page in its own window when
+   everything is up, about 33 seconds later. Then do
    [STEP 7](#step-7--paste-your-openrouter-key-in-her-first-run-window): paste your OpenRouter key in her
    first-run window.
 
-To stop her, close the Terminal window, or double-click `Stop_OpenAmika.command`. To update her, double-click
+The app's menu-bar item (a sparkle) shows her status and has Open Window, Show Desktop Pet, Stop, Restart, Open
+Logs, Start at Login and Quit. Quitting the app stops her. When something is missing, the app offers the setup and
+shows its output; for her voice it shows her license first and installs it only when you accept. Build, sign and
+notarize the app yourself: [app-macos/README.md](app-macos/README.md).
+
+Without the app, `./Start_OpenAmika.command` starts her in Terminal and opens her page in your browser. To stop her,
+close the Terminal window, or double-click `Stop_OpenAmika.command`. To update her, double-click
 `Update_OpenAmika.command`. It works like the Windows update below. For her desktop window, use
 `Start_OpenAmika_Pet.command` ([Desktop pet mode](#desktop-pet-mode)).
 
@@ -220,7 +228,8 @@ The limits on a Mac:
 - A Mac with less than 16 GB gets no camera eyes unless you ask for them:
   `bash scripts/setup_macos.sh --vision on`. Intel Macs are untested. Without Apple Silicon she runs on the CPU.
 - Her desktop window plays her voice on the system output, even when the browser tab had picked another speaker.
-  macOS asks once whether **OpenAmika** may use the microphone, and again after each rebuild of her window.
+  macOS asks once whether **OpenAmika** may use the microphone, and again after each rebuild of the app that is
+  signed ad hoc (a Developer ID signature keeps the answer).
 
 ## Updating her (keeps her memory)
 
@@ -473,18 +482,20 @@ Drag her to move the window; the mouse wheel over her makes her bigger or smalle
 her. Closing her window does not stop her: the **Desktop pet** button (or `envs\brain\Scripts\python.exe pet.py`)
 opens it again, `Stop_OpenAmika.bat` stops everything.
 
-**On a Mac** her window is a small native app (AppKit and WebKit) instead of pywebview, built on your Mac once with
-the Xcode Command Line Tools (`xcode-select --install`; full Xcode is not needed). **Install and open** on the page
-builds it, or build it by hand:
+**On a Mac** her window is part of the OpenAmika app (AppKit and WebKit) instead of pywebview, built on your Mac
+once with the Xcode Command Line Tools (`xcode-select --install`; full Xcode is not needed). The setup builds it;
+**Install and open** on the page builds it too, or build it by hand:
 
 ```sh
-envs/brain/bin/python scripts/build_pet_macos.py
+python3 app-macos/build.py
 ```
 
-It lands in `envs/pet/OpenAmika.app`; `pet.py` (and `launch.py --pet`) opens it. The first time you switch her
-microphone on there, macOS asks whether **OpenAmika** may use the microphone; allow it once (System Settings →
-Privacy & Security → Microphone, should you change your mind). After a rebuild macOS asks again. Her window is on
-every desktop (Space) and stays over full-screen apps; it has no Dock icon, so close it with her own close button.
+It lands in `envs/app/OpenAmika.app`; `pet.py` (and `launch.py --pet`, and **Show Desktop Pet** in the app) opens it.
+The first time you switch her microphone on, macOS asks whether **OpenAmika** may use the microphone; allow it once
+(System Settings → Privacy & Security → Microphone, should you change your mind). Her page in the app's window and
+her desktop window are one app to macOS, so it asks once. After a rebuild of an app signed ad hoc, macOS asks again.
+Her window is on every desktop (Space) and stays over full-screen apps; it has no Dock icon of its own, so close it
+with her own close button.
 
 - One conversation at a time: while she is on your desktop, the page waits for her. **Bring her back here** on the
   page, or the full-page button on her window, moves her back.
