@@ -3,16 +3,19 @@
 """Her desktop pet window, opened and closed from the web UI: the "Desktop pet" button on the Use page.
 
 The window itself is pet.py (repo root): the Use page with ?pet=1 in a frameless, see-through, always-on-top
-pywebview window. pet.py runs in the brain environment's Python, where pywebview is an optional install
-(brain/requirements-pet.txt). This module runs inside the speech server (speech/api.py: GET /api/pet and
+window. pet.py runs in the brain environment's Python. On Windows it is a pywebview window, an optional install
+(brain/requirements-pet.txt); on macOS pet.py hands its process over to a small native app (pet-macos/, built into
+envs/pet/OpenAmika.app by scripts/build_pet_macos.py). This module runs inside the speech server (speech/api.py: GET /api/pet and
 POST /api/pet/open, /api/pet/close, /api/pet/install), which starts that Python, waits until her page is alive in the
 window, and can ask the window to close.
 
-How the two processes find each other: pet.py holds a named Windows event for as long as its window lives
-(event_name() here, instance_name() there: the same name, made from the folder OpenAmika is in), and makes a second
-one, "<name>-ready", when her page in the window has asked for its hand-over. The first event existing means "her
-window is open"; setting it means "close now". No port and no file: Windows drops both events with the process, so
-nothing stale is left behind after a crash.
+How the two processes find each other: pet.py holds a flag for as long as its window lives (event_name() here,
+instance_name() there: the same name, made from the folder OpenAmika is in), and raises a second one, "<name>-ready",
+when her page in the window has asked for its hand-over. The first flag being held means "her window is open";
+setting it means "close now". On Windows a flag is a named event; on macOS (where pet.py's process becomes her native
+window, pet-macos/) a file in ~/Library/Caches/OpenAmika that the window holds an flock on, and "close now" is a write
+to it. Either way the system drops the flag with the process, so nothing stale is left behind after a crash.
+_Windows and _MacOS below are the two systems' halves (FLAGS).
 
 Standard library only: the speech environment has no pywebview and needs none.
 """
@@ -23,7 +26,9 @@ import hashlib
 import ipaddress
 import json
 import os
+import signal
 import subprocess
+import sys
 import threading
 import time
 from datetime import datetime
@@ -40,13 +45,16 @@ NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 SYNCHRONIZE, EVENT_MODIFY_STATE = 0x00100000, 0x0002
 ERROR_FILE_NOT_FOUND, ERROR_ACCESS_DENIED = 2, 5
 READY = '-ready'                 # pet.py makes "<event_name()>-ready" when her page in the window is alive
+FLAG_DIR = Path.home() / 'Library' / 'Caches' / 'OpenAmika'   # macOS (pet.py FLAGS)
 
 LOCAL_NAMES = frozenset({'localhost', '127.0.0.1', '::1'})
 # a tunnel, a reverse proxy or Tailscale Serve also arrives from 127.0.0.1; each names the real caller in one of these
 FORWARDED = ('x-forwarded-for', 'x-forwarded-host', 'x-forwarded-proto', 'forwarded', 'x-real-ip',
              'tailscale-user-login')
 RECHECK_S = 10.0                 # "pywebview is missing" is asked again after this long; "it is there" is kept
-CHECK = 'import importlib.util, sys; sys.exit(0 if importlib.util.find_spec("webview") else 3)'
+HOST_APP = ROOT / 'envs' / 'pet' / 'OpenAmika.app'    # macOS: her native window (pet.py HOST_APP)
+HOST_BINARY = HOST_APP / 'Contents' / 'MacOS' / 'OpenAmika'
+BUILD = ROOT / 'scripts' / 'build_pet_macos.py'
 
 _installed = {}                  # python path -> (verdict, when it was checked)
 _child = None                    # the pet.py process this server started (None: none, or she was opened another way)
@@ -93,19 +101,22 @@ def pet_python(env=None, root=ROOT) -> Path:
     if named:
         path = Path(named)
         return path if path.is_absolute() else root / path
-    return root / 'envs' / 'brain' / 'Scripts' / 'python.exe'
+    if os.name == 'nt':
+        return root / 'envs' / 'brain' / 'Scripts' / 'python.exe'
+    return root / 'envs' / 'brain' / 'bin' / 'python'
 
 
 def has_pywebview(python, fresh=False) -> bool:
-    """Whether `python` can import pywebview (asked of that Python itself: it is not this one). A yes is kept; a no
-    is asked again after RECHECK_S seconds, or at once with fresh=True (after an install)."""
+    """Whether `python` can open her window: on Windows it can import pywebview, on macOS her native window is built
+    (asked of that Python itself: it is not this one). A yes is kept; a no is asked again after RECHECK_S seconds, or
+    at once with fresh=True (after an install)."""
     key = str(python)
     with _lock:
         known = _installed.get(key)
     if known and not fresh and (known[0] or time.monotonic() - known[1] < RECHECK_S):
         return known[0]
     try:
-        verdict = subprocess.run([key, '-c', CHECK], cwd=str(ROOT), stdin=subprocess.DEVNULL, capture_output=True,
+        verdict = subprocess.run([key, '-c', (FLAGS or _Windows).check], cwd=str(ROOT), stdin=subprocess.DEVNULL, capture_output=True,
                                  timeout=30, creationflags=NO_WINDOW).returncode == 0
     except (OSError, subprocess.SubprocessError):
         verdict = False
@@ -123,40 +134,150 @@ def forget_pywebview(python=None) -> None:
             _installed.pop(str(python), None)
 
 
-# ── the named event ─────────────────────────────────────────────────────────────────────────────────────────────
+# ── the flag ────────────────────────────────────────────────────────────────────────────────────────────────────
 def event_name(root=ROOT) -> str:
-    """The name of the event pet.py holds while her window is open (pet.py instance_name(): keep the two the same).
-    One per OpenAmika folder, so two installs on one PC do not see each other's window; "Local" keeps it inside
-    this Windows session."""
+    """The name of the flag pet.py holds while her window is open (pet.py instance_name(): keep the two the same).
+    One per OpenAmika folder, so two installs on one PC do not see each other's window; "Local" keeps a Windows event
+    inside this Windows session."""
     key = os.path.normcase(str(Path(root).resolve()))
     return r'Local\OpenAmika-pet-' + hashlib.sha1(key.encode('utf-8')).hexdigest()[:16]
 
 
-def _kernel32():
-    global _k32
-    if _k32 is None:
-        from ctypes import wintypes
-        k32 = ctypes.WinDLL('kernel32', use_last_error=True)
-        k32.OpenEventW.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR)
-        k32.OpenEventW.restype = wintypes.HANDLE
-        k32.SetEvent.argtypes = (wintypes.HANDLE,)
-        k32.SetEvent.restype = wintypes.BOOL
-        k32.CloseHandle.argtypes = (wintypes.HANDLE,)
-        k32.CloseHandle.restype = wintypes.BOOL
-        _k32 = k32
-    return _k32
+def flag_path(name) -> Path:
+    """Where the flag `name` lives on macOS (pet.py flag_path(): keep the two the same)."""
+    return FLAG_DIR / (str(name).rsplit('\\', 1)[-1] + '.lock')
+
+
+class _Windows:
+    """pet.py opens her window with pywebview (one pip package). A flag is a named event: it exists while pet.py
+    holds it; SetEvent is "close now"."""
+
+    check = 'import importlib.util, sys; sys.exit(0 if importlib.util.find_spec("webview") else 3)'
+    installer, missing, needs = 'pip', 'that Python still cannot load pywebview', 'pywebview'
+
+    @staticmethod
+    def install_command(python, requirements) -> list:
+        return [str(python), '-m', 'pip', 'install', '--disable-pip-version-check', '--no-input', '-r',
+                str(requirements)]
+
+    @staticmethod
+    def _kernel32():
+        global _k32
+        if _k32 is None:
+            from ctypes import wintypes
+            k32 = ctypes.WinDLL('kernel32', use_last_error=True)
+            k32.OpenEventW.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.LPCWSTR)
+            k32.OpenEventW.restype = wintypes.HANDLE
+            k32.SetEvent.argtypes = (wintypes.HANDLE,)
+            k32.SetEvent.restype = wintypes.BOOL
+            k32.CloseHandle.argtypes = (wintypes.HANDLE,)
+            k32.CloseHandle.restype = wintypes.BOOL
+            _k32 = k32
+        return _k32
+
+    @staticmethod
+    def running(name) -> bool:
+        k32 = _Windows._kernel32()
+        handle = k32.OpenEventW(SYNCHRONIZE, False, name)
+        if handle:
+            k32.CloseHandle(handle)
+            return True
+        return ctypes.get_last_error() == ERROR_ACCESS_DENIED     # it is there, held by a process started as administrator
+
+    @staticmethod
+    def signal(name) -> str:
+        """Set the flag: 'set', 'gone' (nobody holds it) or 'denied' (a window started as administrator)."""
+        k32 = _Windows._kernel32()
+        handle = k32.OpenEventW(EVENT_MODIFY_STATE | SYNCHRONIZE, False, name)
+        if not handle:
+            return 'gone' if ctypes.get_last_error() == ERROR_FILE_NOT_FOUND else 'denied'
+        try:
+            k32.SetEvent(handle)
+        finally:
+            k32.CloseHandle(handle)                  # an open handle would keep the event (and "running") alive
+        return 'set'
+
+    @staticmethod
+    def kill_tree(pid) -> None:
+        """The process with its children (her window's WebView2 processes)."""
+        try:
+            subprocess.run(['taskkill', '/PID', str(pid), '/T', '/F'], stdin=subprocess.DEVNULL, capture_output=True,
+                           timeout=20, creationflags=NO_WINDOW)
+        except (OSError, subprocess.SubprocessError):
+            pass
+
+
+class _MacOS:
+    """pet.py hands over to her native window (pet-macos/, built into HOST_APP by scripts/build_pet_macos.py). A flag
+    is a file that the window holds an exclusive flock on; a write to it is "close now"."""
+
+    check = f'import os, sys; sys.exit(0 if os.path.isfile({str(HOST_BINARY)!r}) else 3)'
+    installer, missing, needs = 'The build', 'her native window is still not there', 'her native window, built here'
+
+    @staticmethod
+    def install_command(python, requirements) -> list:
+        return [str(python), str(BUILD)]
+
+    @staticmethod
+    def running(name) -> bool:
+        import fcntl
+        try:
+            fd = os.open(flag_path(name), os.O_RDONLY)
+        except FileNotFoundError:
+            return False
+        except PermissionError:
+            return True                               # another user's window holds it
+        try:
+            fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)   # held for a moment only: her window asks again when it meets it
+            return False
+        except BlockingIOError:
+            return True
+        finally:
+            os.close(fd)                              # and the shared lock with it
+
+    @staticmethod
+    def signal(name) -> str:
+        if not _MacOS.running(name):
+            return 'gone'
+        try:
+            fd = os.open(flag_path(name), os.O_WRONLY | os.O_APPEND)
+        except FileNotFoundError:
+            return 'gone'
+        except PermissionError:
+            return 'denied'
+        try:
+            os.write(fd, b'close\n')
+        finally:
+            os.close(fd)
+        return 'set'
+
+    @staticmethod
+    def kill_tree(pid) -> None:
+        """WebKit's helper processes belong to launchd and end with the window's process. Waits until it has ended
+        (up to 20 s, as taskkill does), so that its flags are down when this returns."""
+        import select
+        queue = select.kqueue()
+        try:
+            try:
+                queue.control([select.kevent(int(pid), select.KQ_FILTER_PROC, select.KQ_EV_ADD | select.KQ_EV_ONESHOT,
+                                             select.KQ_NOTE_EXIT)], 0)
+            except OSError:
+                return                                # it has ended already
+            os.kill(int(pid), signal.SIGKILL)
+            queue.control(None, 1, 20)
+        except OSError:
+            pass
+        finally:
+            queue.close()
+
+
+FLAGS = {'win32': _Windows, 'darwin': _MacOS}.get(sys.platform)
+SUPPORTED = FLAGS is not None
 
 
 def running(name=None) -> bool:
-    """True while her window is open (whoever opened it): the event exists. Cheap: one kernel call."""
-    if os.name != 'nt':
-        return False
-    k32 = _kernel32()
-    handle = k32.OpenEventW(SYNCHRONIZE, False, name or event_name())
-    if handle:
-        k32.CloseHandle(handle)
-        return True
-    return ctypes.get_last_error() == ERROR_ACCESS_DENIED     # it is there, held by a process started as administrator
+    """True while her window is open (whoever opened it): its flag is held. Cheap: one system call or two."""
+    return SUPPORTED and FLAGS.running(name or event_name())
 
 
 # ── open, close, install (blocking: call them from a worker thread) ─────────────────────────────────────────────
@@ -182,12 +303,10 @@ def _said(path, start, limit=400) -> str:
 
 
 def _kill_tree(pid) -> None:
-    """The process with its children (her window's WebView2 processes)."""
-    try:
-        subprocess.run(['taskkill', '/PID', str(pid), '/T', '/F'], stdin=subprocess.DEVNULL, capture_output=True,
-                       timeout=20, creationflags=NO_WINDOW)
-    except (OSError, subprocess.SubprocessError):
-        pass
+    FLAGS.kill_tree(pid)
+
+
+UNSUPPORTED = 'Her desktop window is for Windows and macOS.'
 
 
 def _failed(reason, code='failed') -> dict:
@@ -202,11 +321,11 @@ def start(base_url, *, power=False, mic=False, audio=None, voice_output=None, py
     in the child's environment; readiness then waits for the page to resolve and apply its own device IDs.
     voice_output preserves the page's spoken-reply setting before the pet connects.
     Returns {'ok': True} ('already': True when her window was open before), or {'ok': False, 'code', 'reason'} with
-    code 'unsupported' (not Windows), 'no_python', 'not_installed' (pywebview is missing: install() adds it),
+    code 'unsupported' (neither Windows nor macOS), 'no_python', 'not_installed' (pywebview is missing: install() adds it),
     'closed' (it opened and went away) or 'failed'."""
     global _child
-    if os.name != 'nt':
-        return _failed('Her desktop window is Windows-only for now.', 'unsupported')
+    if not SUPPORTED:
+        return _failed(UNSUPPORTED, 'unsupported')
     name = name or event_name()
     if running(name):
         return {'ok': True, 'already': True}
@@ -214,7 +333,7 @@ def start(base_url, *, power=False, mic=False, audio=None, voice_output=None, py
     if not python.is_file():
         return _failed(f'The Python for her desktop window was not found: {python}', 'no_python')
     if not has_pywebview(python):
-        return _failed('Her desktop window needs one small install first (pywebview).', 'not_installed')
+        return _failed(f'Her desktop window needs one small install first ({FLAGS.needs}).', 'not_installed')
     command = [str(python), '-X', 'utf8', str(script), '--url', str(base_url), '--close-with', str(os.getpid())]
     command += ['--power'] if power else []
     command += ['--mic'] if mic else []
@@ -266,22 +385,17 @@ def close(name=None, wait=6.0) -> dict:
     """Ask her window to close (whoever opened it) and wait until it has gone.
     {'ok': True, 'was_running': bool}, or {'ok': False, 'reason': ...} when it stays."""
     global _child
-    if os.name != 'nt':
+    if not SUPPORTED:
         return {'ok': True, 'was_running': False}
     name = name or event_name()
-    k32 = _kernel32()
-    handle = k32.OpenEventW(EVENT_MODIFY_STATE | SYNCHRONIZE, False, name)
-    if not handle:
-        if ctypes.get_last_error() == ERROR_FILE_NOT_FOUND:
-            with _lock:
-                _child = None
-            return {'ok': True, 'was_running': False}
+    said = FLAGS.signal(name)
+    if said == 'gone':
+        with _lock:
+            _child = None
+        return {'ok': True, 'was_running': False}
+    if said == 'denied':
         return {'ok': False, 'reason': 'Her window was started as administrator, so this page may not close it. '
                                        'Close it with its own ✕ button (hover her).'}
-    try:
-        k32.SetEvent(handle)
-    finally:
-        k32.CloseHandle(handle)                  # an open handle would keep the event (and "running") alive
     with _lock:
         proc = _child
     deadline = time.monotonic() + wait
@@ -300,17 +414,17 @@ def close(name=None, wait=6.0) -> dict:
 
 
 def install(python=None, requirements=REQUIREMENTS, log=INSTALL_LOG, timeout=600.0) -> dict:
-    """pip-install her window's one package (pywebview, about 5 MB) into the Python her window runs in: the page's
-    "Install and open". The same as the README's `python -m pip install -r brain/requirements-pet.txt`."""
-    if os.name != 'nt':
-        return _failed('Her desktop window is Windows-only for now.', 'unsupported')
+    """The page's "Install and open". Windows: pip-install her window's one package (pywebview, about 5 MB) into the
+    Python her window runs in, as the README's `python -m pip install -r brain/requirements-pet.txt`. macOS: build her
+    native window with that Python, as `python scripts/build_pet_macos.py` (Swift, from the Command Line Tools)."""
+    if not SUPPORTED:
+        return _failed(UNSUPPORTED, 'unsupported')
     python = Path(python or pet_python())
     if not python.is_file():
         return _failed(f'The Python for her desktop window was not found: {python}', 'no_python')
     if has_pywebview(python, fresh=True):
         return {'ok': True, 'already': True}
-    command = [str(python), '-m', 'pip', 'install', '--disable-pip-version-check', '--no-input',
-               '-r', str(requirements)]
+    command = FLAGS.install_command(python, requirements)
     log = Path(log)
     try:
         log.parent.mkdir(parents=True, exist_ok=True)
@@ -327,9 +441,8 @@ def install(python=None, requirements=REQUIREMENTS, log=INSTALL_LOG, timeout=600
     if code == 0:
         if has_pywebview(python, fresh=True):
             return {'ok': True}
-        return _failed(f'pip finished, but that Python still cannot load pywebview. See logs/{log.name}.',
-                       'install_failed')
+        return _failed(f'{FLAGS.installer} finished, but {FLAGS.missing}. See logs/{log.name}.', 'install_failed')
     lines = _lines(log, offset)
     errors = [line for line in lines if line.startswith('ERROR:')]
-    said = (errors[-1] if errors else lines[-1] if lines else f'pip stopped with code {code}.')[:300]
+    said = (errors[-1] if errors else lines[-1] if lines else f'{FLAGS.installer} stopped with code {code}.')[:300]
     return _failed(f'{said} The full output is in logs/{log.name}.', 'install_failed')

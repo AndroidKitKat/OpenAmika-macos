@@ -361,7 +361,7 @@ GPU memory). Attach it when you ask on [Discord](https://discord.gg/mekahime) or
 ## Desktop pet mode
 
 She can also stand on your desktop by herself: a see-through window with only her in it, on top of your other
-programs, with her voice, lip-sync and expressions as on the Use page. Windows only.
+programs, with her voice, lip-sync and expressions as on the Use page. On Windows and on macOS.
 
 **From the Use page (the easy way):** open the expand menu at the top-right of her stage and choose **Desktop pet**.
 
@@ -397,6 +397,19 @@ Hover over her for a small bar: power, microphone, the full page, close. Click t
 Drag her to move the window; the mouse wheel over her makes her bigger or smaller; she comes back where you left
 her. Closing her window does not stop her: the **Desktop pet** button (or `envs\brain\Scripts\python.exe pet.py`)
 opens it again, `Stop_OpenAmika.bat` stops everything.
+
+**On a Mac** her window is a small native app (AppKit and WebKit) instead of pywebview, built on your Mac once with
+the Xcode Command Line Tools (`xcode-select --install`; full Xcode is not needed). **Install and open** on the page
+builds it, or build it by hand:
+
+```sh
+envs/brain/bin/python scripts/build_pet_macos.py
+```
+
+It lands in `envs/pet/OpenAmika.app`; `pet.py` (and `launch.py --pet`) opens it. The first time you switch her
+microphone on there, macOS asks whether **OpenAmika** may use the microphone; allow it once (System Settings →
+Privacy & Security → Microphone, should you change your mind). After a rebuild macOS asks again. Her window is on
+every desktop (Space) and stays over full-screen apps; it has no Dock icon, so close it with her own close button.
 
 - One conversation at a time: while she is on your desktop, the page waits for her. **Bring her back here** on the
   page, or the full-page button on her window, moves her back.

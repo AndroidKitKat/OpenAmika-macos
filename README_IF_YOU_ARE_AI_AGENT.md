@@ -123,7 +123,7 @@ everything this launcher started. Every process binds 127.0.0.1.
 | embedder | `brain/embed_server.py` | `envs/embed` (torch 2.10.0, sentence-transformers) | 8011 (`embedder.port`) | `GET /health` | – (BAAI/bge-m3, cut to 768 dims) |
 | vision (her eyes) | `vision/vlm_service.py` | `envs/vision` (torch 2.10.0 + torchvision 0.25.0, transformers) | 8014 (`vision.port`) | `GET /api/health` | speech (`ws://127.0.0.1:53000/ws/vlm_feed`); only when `vision.enabled` |
 | messengers | `messengers/service.py` | `envs/speech` | 5215 (`messengers_port`) | `GET /health` | the brain (Socket.IO), Discord / Telegram |
-| pet window (optional: `launch.py --pet`, or the Use page's **Desktop pet** button) | `pet.py` (pywebview, Microsoft Edge WebView2) | `envs/brain` + `brain/requirements-pet.txt` | – | its process (`logs/pet.log`) | speech (`/use?pet=1`, `WS /ws/dialog`), §8.2 |
+| pet window (optional: `launch.py --pet`, or the Use page's **Desktop pet** button) | `pet.py` (Windows: pywebview, Microsoft Edge WebView2; macOS: becomes `envs/pet/OpenAmika.app`, from `pet-macos/`) | `envs/brain` + `brain/requirements-pet.txt` (Windows) or `scripts/build_pet_macos.py` (macOS) | – | its process (`logs/pet.log`) | speech (`/use?pet=1`, `WS /ws/dialog`), §8.2 |
 | her voice server | `vendor/tts-engine/main.py` (aiohttp + Socket.IO, GPT-SoVITS v2ProPlus) | `vendor/tts-engine/.venv` (torch 2.9.1, CUDA 12.8) | 8002 (`tts_url`, `services.tts`) | `GET /ping` (`503 loading` for ~20 s, then `ok`) | – |
 | Ollama (optional) | – | – | 11434 (`local_model_url`, Setup → Brain) | – | – |
 | mosquitto / zigbee2mqtt (optional, IoT) | `IoT/` | – | 1883 / 8080 | – | the `iot` MCP server (`servers/openamika-iot`) |
@@ -155,7 +155,7 @@ and the interactive map at `/flow`. Socket protocol: [brain/PROTOCOL.md](brain/P
 | `launch.py` | the launcher: grace cleanup of an earlier instance of this folder, a reserved port moved (`move_reserved_ports`), pre-flight (`--check`), start order, the one-console dashboard (a core row that is not up says why: `start_failure`), Ctrl+C stops all; `--wipe-memory [--force]`, `--diagnose`, `--stop` (what `Stop_OpenAmika.command` runs); what differs between Windows and macOS (process and port listings, hidden processes, the close-window handler, stopping a process tree, `Scripts\python.exe` vs `bin/python`, `%VARIABLES%`) is in one place, `HOST` (`WindowsHost` / `PosixHost`); writes `logs/preflight.json`, `logs/instance.json`, `logs/launcher.log`, `logs/diagnose-*.zip` (and `settings.json` when a port moved, the old one in `settings.json.bak`) |
 | `Update_OpenAmika.bat` (`scripts/update_openamika.ps1`); on macOS `Update_OpenAmika.command` (`scripts/update_openamika.sh`) | update a git clone in place: refuses while she runs, zips her memory and settings into `backups/update-<yyyyMMdd-HHmm>.zip`, `git stash` / `pull --ff-only` / `stash pop` (a conflict keeps the person's version), then the setups' checks and, when something changed, the setups (§5.7) |
 | `Start_OpenAmika.bat` / `Stop_OpenAmika.bat` (`Stop_OpenAmika.ps1`) | start (reads `brain_python` from `settings.json`; sets `OPENAMIKA_PAUSE_ON_ERROR=1`, so a launcher that fails keeps its window open and names `logs\launcher.log`) / stop exactly what this folder started (by script path, `logs/instance.json`, and a launcher that this folder's brain python runs as a relative `launch.py`). The `.bat` ends with `pause`: from a terminal without a console use `powershell -NoProfile -ExecutionPolicy Bypass -File Stop_OpenAmika.ps1`. On macOS `Start_OpenAmika.command` / `Start_OpenAmika_Pet.command` / `Stop_OpenAmika.command` (double-click in Finder, or `./Start_OpenAmika.command` in a terminal; they read `settings.json` with `plutil`, `scripts/macos_lib.sh`): the launcher runs in that Terminal window, and closing it stops what it started |
-| `pet.py`, `Start_OpenAmika_Pet.bat`, `brain/requirements-pet.txt`, `speech/pet_window.py` | her desktop pet window (§8.2): `launch.py --pet` (what the `.bat` runs) opens it instead of the browser; the Use page's **Desktop pet** button opens it from the page (`speech/pet_window.py` is the gateway's side of that button: standard library only); the optional pywebview it needs |
+| `pet.py`, `Start_OpenAmika_Pet.bat`, `brain/requirements-pet.txt`, `speech/pet_window.py`, `pet-macos/`, `scripts/build_pet_macos.py` | her desktop pet window (§8.2): `launch.py --pet` (what the `.bat` runs) opens it instead of the browser; the Use page's **Desktop pet** button opens it from the page (`speech/pet_window.py` is the gateway's side of that button: standard library only); the optional pywebview it needs on Windows; on macOS the native window (Swift: AppKit + WebKit) that `pet.py` hands its process to, and its build into `envs/pet/OpenAmika.app` |
 | `Tailscale_Serve_OpenAmika.bat` (macOS: `Tailscale_Serve_OpenAmika.command`) | maps `https://<machine>.<tailnet>.ts.net:8447/` to the speech port with Tailscale Serve (`off` removes it) |
 | `scripts/setup_windows.ps1` | Windows entry point: finds Python 3.11, else 3.12 (`py -3.11`, `python3.11`, `python`, then the same for 3.12), passes the caller's folder and shell on (`OPENAMIKA_CALLER_DIR`, `OPENAMIKA_CALLER_SHELL`) and runs `scripts/setup_core.py`; started from Explorer it waits for Enter |
 | `scripts/setup_core.py` | her brain, ears, memory and eyes: the optional Hugging Face token first, `envs/brain`, `envs/speech`, `envs/embed`, `envs/vision`, SenseVoiceSmall, bge-m3, Qwen3-VL-2B (or the models an existing `settings.json` names; their big weight files fetched resumably first), then `settings.json`, `brain/.env`; `--check`, `--cpu`, `--vision auto|on|off`, `--reinstall`, `--no-token-prompt` |
@@ -997,7 +997,8 @@ dialogue** card still show everything.
 
 ### 8.2 Her desktop pet window (`pet.py`)
 
-Optional and Windows only (tested on Windows 11 build 26200, WebView2 157, pywebview 6.2.1): her Live2D stage alone in
+Optional, on Windows (tested on Windows 11 build 26200, WebView2 157, pywebview 6.2.1) and macOS (a native app, see
+*macOS* at the end of this section; checked on macOS 27 on Apple silicon): her Live2D stage alone in
 a frameless, see-through, always-on-top window (the "desktop pet" of AIRI and similar companions). Nothing else
 depends on it, and it adds no feature of its own: same page, same dialog socket, same voice, lip-sync and expressions.
 
@@ -1091,8 +1092,36 @@ depends on it, and it adds no feature of its own: same page, same dialog socket,
   WebView2's prompt. WebView2 lets audio start without a click (a new `AudioContext` runs at once), so her voice
   needs no click on the window. pywebview passes WebView2 its own browser arguments, so
   `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS` has no effect on this window (checked on the browser process).
-- **Limits**: the see-through part of the window still takes clicks (no click-through yet); Windows only; Windows 10
-  and Windows 11 before 22H2 are untested. To check the page without opening a window on someone's screen, load
+- **Limits**: the see-through part of the window still takes clicks (no click-through yet); Windows 10
+  and Windows 11 before 22H2 are untested.
+- **macOS**: `pet.py` does everything above up to the window itself (its options, `<url>/health`, exit 1 when it does
+  not answer), then hands its own process over to `envs/pet/OpenAmika.app/Contents/MacOS/OpenAmika` (`become()`:
+  `posix_spawn` with `POSIX_SPAWN_SETEXEC`, so the pid, output and environment the launcher and the gateway hold stay
+  the same). It passes `--url`, `--root`, `--instance <instance_name()>` and its own `--power`, `--mic`,
+  `--voice-output`/`--no-voice-output`, `--close-with`, `--debug`; `AMIKA_PET_AUDIO` travels in the environment.
+  Exit 2 when the app is not built: `envs/brain/bin/python scripts/build_pet_macos.py` (SwiftPM from the Xcode
+  Command Line Tools, `pet-macos/Package.swift`; the bundle gets `pet-macos/Info.plist` and an ad-hoc signature).
+  The app (`pet-macos/Sources/OpenAmikaPet/main.swift`) keeps the same contract: a borderless, non-activating
+  `NSPanel` at the status-window level, clear background, no shadow, on every Space, beside full-screen apps and
+  left standing by Mission Control (`canJoinAllSpaces`, `fullScreenAuxiliary`, `stationary`, `ignoresCycle`); a
+  `WKWebView` that draws no background; `window.pywebview.api` (`handover`, `handover_done`, `zoom`, `full_page`,
+  `close`) and the `pywebviewready` event injected at document start and answered through a
+  `WKScriptMessageHandlerWithReply`, for her own origin only; `.pywebview-drag-region` drags the window; the same
+  `logs/pet-window/window.json` (points, y down from the primary screen's top edge); audio starts without a click;
+  a WebKit profile of its own per OpenAmika folder (`WKWebsiteDataStore(forIdentifier:)`, from the instance name);
+  no Dock icon (`LSUIElement`). The flags are files in `~/Library/Caches/OpenAmika/<instance without Local\>.lock`
+  that the app holds an exclusive `flock` on (`-ready.lock` from the hand-over on); `speech/pet_window.py` looks with
+  a shared non-blocking lock, writes `close` into the file to close her, and the kernel drops the locks with the
+  process, so a crash leaves nothing held. A page that does not load is exit 1. **Microphone**: the app's
+  `Info.plist` has `NSMicrophoneUsageDescription`; its `WKUIDelegate` grants the microphone to her own origin and
+  leaves every other request to WebKit's prompt; `become()` also sets the responsibility "disclaim" attribute, so
+  macOS asks *OpenAmika* (`org.openamika.pet`) for the microphone, not the terminal or service that started her
+  (checked in `tccd`'s log: the request is attributed to `org.openamika.pet` and prompts for it). A plain Python
+  host cannot do that: it has no bundle, WebKit hides `navigator.mediaDevices` from it, and macOS asks its parent.
+  The ad-hoc signature changes with every build, so macOS asks again after a rebuild. On macOS the Use page's
+  **Install and open** runs the build (`install()`, output in `logs/pet-install.log`), and "installed" means the app
+  is built. Tests: `tests/test_pet_macos.py` opens the real app against a stand-in page (skipped where it is not
+  built); `tests/test_pet_button.py` runs the gateway's side against a stand-in that holds the flags the same way. To check the page without opening a window on someone's screen, load
   `/use?pet=1` in headless Microsoft Edge (the same engine) with `--mute-audio`.
 
 ## 9. Troubleshooting

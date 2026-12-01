@@ -70,7 +70,9 @@ INSTANCE = LOGS / 'instance.json'
 PREFLIGHT = LOGS / 'preflight.json'
 NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
 CORE_SCRIPTS = ('launch.py', 'brain/webui.py', 'speech/api.py', 'brain/embed_server.py', 'vision/vlm_service.py',
-                'messengers/service.py', 'pet.py')
+                'messengers/service.py', 'pet.py',
+                # on macOS pet.py becomes her native window, so the process is named by the app's binary
+                'envs/pet/OpenAmika.app/Contents/MacOS/OpenAmika')
 AGENT_HEALTH = {'hermes': ('HERMES_URL', '/health'), 'nanomuse': ('NANOMUSE_URL', '/api/health')}
 # the smart-home chain is several processes but one thing to the person: one row, one light
 IOT_SERVICES = ('mqtt', 'zigbee2mqtt')
@@ -1985,13 +1987,20 @@ class PageOpener:
 
 # ── her desktop pet (launch.py --pet) ────────────────────────────────────────────────────
 PET_REQUIREMENTS = os.path.join('brain', 'requirements-pet.txt')
+PET_BUILD = os.path.join('scripts', 'build_pet_macos.py')
 
 
 def pet_check():
     """(level, detail) of the 'pet window' pre-flight line: pet.py runs in this Python (the brain's) and needs pywebview
-    in it, on Windows. Without it the page opens in the browser as usual."""
+    in it on Windows, and her native window built on macOS (pet-macos/). Without it the page opens in the browser as
+    usual."""
+    if sys.platform == 'darwin':
+        if not (ROOT / 'envs' / 'pet' / 'OpenAmika.app' / 'Contents' / 'MacOS' / 'OpenAmika').is_file():
+            return 'err', (f'her native window is not built yet: {shown(sys.executable)} {PET_BUILD} '
+                           '(the page opens in your browser until then)')
+        return 'ok', 'her native window is built: it opens when speech is up (pet.py)'
     if os.name != 'nt':
-        return 'err', 'her desktop pet window is Windows-only; the page opens in your browser instead'
+        return 'err', 'her desktop pet window is for Windows and macOS; the page opens in your browser instead'
     if importlib.util.find_spec('webview') is None:
         return 'err', (f'pywebview is not installed: {shown(sys.executable)} -m pip install -r {PET_REQUIREMENTS} '
                        '(the page opens in your browser until then)')

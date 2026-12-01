@@ -6,6 +6,7 @@ Offline; imports pet.py and launch.py without running them, and never opens a wi
 import importlib.util
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -132,16 +133,34 @@ class GeometryTests(unittest.TestCase):
 
 
 class LaunchPetTests(unittest.TestCase):
+    @unittest.skipUnless(sys.platform in ("win32", "darwin"), "her desktop window is for Windows and macOS")
     def test_pet_check_names_the_install_command(self):
-        with mock.patch.object(launch.importlib.util, "find_spec", return_value=None), \
-                mock.patch.object(launch.os, "name", "nt"):
+        if sys.platform == "win32":                  # pywebview in the launcher's Python
+            with mock.patch.object(launch.importlib.util, "find_spec", return_value=None):
+                level, detail = launch.pet_check()
+            self.assertEqual(level, "err")
+            self.assertIn("-m pip install -r " + os.path.join("brain", "requirements-pet.txt"), detail)
+            self.assertIn("browser", detail)
+            with mock.patch.object(launch.importlib.util, "find_spec", return_value=object()):
+                self.assertEqual(launch.pet_check()[0], "ok")
+            return
+        with tempfile.TemporaryDirectory() as tmp:   # macOS: her native window, built in this folder
+            with mock.patch.object(launch, "ROOT", Path(tmp)):
+                level, detail = launch.pet_check()
+            self.assertEqual(level, "err")
+            self.assertIn(os.path.join("scripts", "build_pet_macos.py"), detail)
+            self.assertIn("browser", detail)
+            host = Path(tmp) / "envs" / "pet" / "OpenAmika.app" / "Contents" / "MacOS" / "OpenAmika"
+            host.parent.mkdir(parents=True)
+            host.write_bytes(b"")
+            with mock.patch.object(launch, "ROOT", Path(tmp)):
+                self.assertEqual(launch.pet_check()[0], "ok")
+
+    def test_elsewhere_the_page_opens_in_the_browser(self):
+        with mock.patch.object(launch.sys, "platform", "linux"), mock.patch.object(launch.os, "name", "posix"):
             level, detail = launch.pet_check()
         self.assertEqual(level, "err")
-        self.assertIn("-m pip install -r " + os.path.join("brain", "requirements-pet.txt"), detail)
         self.assertIn("browser", detail)
-        with mock.patch.object(launch.importlib.util, "find_spec", return_value=object()), \
-                mock.patch.object(launch.os, "name", "nt"):
-            self.assertEqual(launch.pet_check()[0], "ok")
 
     def test_the_row_follows_the_window(self):
         window = launch.PetWindow("http://localhost:53000")
@@ -169,6 +188,58 @@ class LaunchPetTests(unittest.TestCase):
         self.assertIn("pet.py", launch.CORE_SCRIPTS)                # grace cleanup of an earlier instance
         stop = (ROOT / "Stop_OpenAmika.ps1").read_text("utf-8-sig")
         self.assertIn("(Join-Path $root 'pet.py')", stop)
+
+
+class NativeHandOverTests(unittest.TestCase):
+    """macOS: pet.py hands its process over to her native window (pet-macos/) with its own options."""
+
+    def args(self, *argv):
+        with mock.patch.object(pet, "become", side_effect=SystemExit("became")) as become, \
+                mock.patch.object(pet, "reachable", return_value=True), \
+                mock.patch.object(pet, "HOST", ROOT / "pet.py"):        # a file that exists stands in for the app
+            with self.assertRaises(SystemExit):
+                pet.open_native(pet.main.__globals__["argparse"].Namespace(**self.namespace(*argv)))
+        return become.call_args.args[0]
+
+    @staticmethod
+    def namespace(*argv):
+        parsed = {"url": None, "debug": False, "power": False, "mic": False, "voice_output": None, "close_with": None}
+        parsed.update(dict(argv))
+        return parsed
+
+    def test_her_options_and_what_only_pet_py_knows(self):
+        command = self.args(("url", "http://localhost:53010"), ("power", True), ("mic", True),
+                            ("voice_output", False), ("close_with", 4242))
+        self.assertEqual(command, [str(ROOT / "pet.py"), "--url", "http://localhost:53010", "--root", str(ROOT),
+                                   "--instance", pet.instance_name(), "--power", "--mic", "--no-voice-output",
+                                   "--close-with", "4242"])
+        self.assertEqual(self.args(("url", "http://localhost:53010/"), ("debug", True))[-1], "--debug")
+        self.assertNotIn("--power", self.args(("url", "http://x:1")))   # nothing is handed over that was not on
+
+    def test_not_built_yet_says_how(self):
+        with mock.patch.object(pet, "HOST", ROOT / "envs" / "no-such-app"), mock.patch("sys.stderr") as err:
+            self.assertEqual(pet.open_native(pet.main.__globals__["argparse"].Namespace(**self.namespace())), 2)
+        said = "".join(call.args[0] for call in err.write.call_args_list)
+        self.assertIn(os.path.join("scripts", "build_pet_macos.py"), said)
+        self.assertIn("browser", said)
+
+    def test_nobody_answers(self):
+        with mock.patch.object(pet, "HOST", ROOT / "pet.py"), mock.patch.object(pet, "reachable", return_value=False), \
+                mock.patch.object(pet, "become") as become, mock.patch("sys.stderr"):
+            self.assertEqual(pet.open_native(pet.main.__globals__["argparse"].Namespace(**self.namespace())), 1)
+        become.assert_not_called()
+
+    @unittest.skipUnless(sys.platform == "darwin", "posix_spawn's exec and responsibility flags are macOS's")
+    def test_the_launcher_keeps_watching_the_same_process(self):
+        # the launcher and the gateway hold the pid they started: her window must be that process, with its output
+        script = ("import importlib.util, os, sys; spec = importlib.util.spec_from_file_location('p', sys.argv[1]); "
+                  "pet = importlib.util.module_from_spec(spec); spec.loader.exec_module(pet); "
+                  "print(os.getpid(), flush=True); pet.become(['/bin/sh', '-c', 'echo $$'])")
+        out = subprocess.run([sys.executable, "-c", script, str(ROOT / "pet.py")], capture_output=True, text=True,
+                             timeout=60)
+        first, second = out.stdout.split()
+        self.assertEqual(first, second)
+        self.assertNotIn("did not take over", out.stderr)                   # the disclaiming exec, not the fallback
 
 
 class ShippedTests(unittest.TestCase):

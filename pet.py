@@ -1,7 +1,11 @@
 #!/usr/bin/env python3
 # Copyright (c) 2026 MekaHime Inc.
 # SPDX-License-Identifier: MIT
-"""OpenAmika's desktop pet: her Live2D stage alone, in a transparent, always-on-top window on your desktop (Windows).
+"""OpenAmika's desktop pet: her Live2D stage alone, in a transparent, always-on-top window on your desktop.
+
+On macOS this script checks its options and her address, then hands its process over to her native window
+(pet-macos/, built into envs/pet/OpenAmika.app by scripts/build_pet_macos.py: open_native() below), which keeps the
+contract described here. Everything else below is the Windows window.
 
     envs\\brain\\Scripts\\python.exe pet.py           her window, for the OpenAmika that runs from this folder
     ... --url http://localhost:53000                another address (default: settings.json "chat_port")
@@ -55,6 +59,9 @@ SWP_NOZORDER, SWP_NOACTIVATE = 0x0004, 0x0010
 SYNCHRONIZE, INFINITE = 0x00100000, 0xFFFFFFFF
 ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS = 5, 183
 READY = '-ready'                 # the second event's name: instance_name() + READY (speech/pet_window.py READY)
+HOST_APP = ROOT / 'envs' / 'pet' / 'OpenAmika.app'   # macOS: scripts/build_pet_macos.py (speech/pet_window.py HOST_APP)
+HOST = HOST_APP / 'Contents' / 'MacOS' / 'OpenAmika'
+BUILD = os.path.join('scripts', 'build_pet_macos.py')
 
 
 # ── plain helpers (no pywebview, no Windows; tests/test_pet.py) ─────────────────────────────────────────────────
@@ -578,6 +585,62 @@ def prepare(window, api: PetApi, base: str, size: tuple) -> None:
     form.webview.CoreWebView2InitializationCompleted += on_ready
 
 
+# ── macOS: the native window (pet-macos/, built into HOST_APP) ──────────────────────────────────────────────────────
+def native_command(args, base: str) -> list:
+    """The native window's command line: pet.py's own options, and what only pet.py knows (this folder, the flag's
+    name). The window's state travels as it does to pywebview: power and mic here, audio labels in AMIKA_PET_AUDIO."""
+    command = [str(HOST), '--url', base, '--root', str(ROOT), '--instance', instance_name()]
+    command += ['--power'] if args.power else []
+    command += ['--mic'] if args.mic else []
+    if args.voice_output is not None:
+        command += ['--voice-output' if args.voice_output else '--no-voice-output']
+    command += ['--close-with', str(args.close_with)] if args.close_with else []
+    command += ['--debug'] if args.debug else []
+    return command
+
+
+def become(command: list) -> None:
+    """Replace this process with `command` (the same pid, output and environment: the launcher and the gateway keep
+    watching the process they started) and make it responsible for itself. macOS asks about the microphone for the
+    responsible process, which would otherwise be the terminal or service that started OpenAmika, not this app with
+    its own name and usage description. posix_spawn with POSIX_SPAWN_SETEXEC and the responsibility "disclaim"
+    attribute does both; where that is refused, a plain exec still opens her window."""
+    for stream in (sys.stdout, sys.stderr):
+        stream.flush()
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+        attr = ctypes.c_void_p()
+        if libc.posix_spawnattr_init(ctypes.byref(attr)) == 0:
+            libc.posix_spawnattr_setflags(ctypes.byref(attr), ctypes.c_short(0x0040))       # POSIX_SPAWN_SETEXEC
+            libc.responsibility_spawnattrs_setdisclaim(ctypes.byref(attr), 1)
+            argv = (ctypes.c_char_p * (len(command) + 1))(*[os.fsencode(part) for part in command], None)
+            environ = [os.fsencode(f'{key}={value}') for key, value in os.environ.items()]
+            envp = (ctypes.c_char_p * (len(environ) + 1))(*environ, None)
+            error = libc.posix_spawn(None, os.fsencode(command[0]), None, ctypes.byref(attr), argv, envp)
+            print(f'pet: the native window did not take over this process (error {error}); starting it plainly',
+                  file=sys.stderr, flush=True)
+    except (AttributeError, OSError) as error:
+        print(f'pet: {type(error).__name__}: {error}; starting the native window plainly', file=sys.stderr, flush=True)
+    os.execv(command[0], command)
+
+
+def open_native(args) -> int:
+    """macOS: her window is a small native app (AppKit, WebKit), with the same options, flags, bridge and exit codes
+    as the pywebview window on Windows; this process becomes it."""
+    if not HOST.is_file():
+        print('Her desktop pet window is not built yet on this Mac. Build it once (needs the Xcode Command Line Tools):\n'
+              f'    "{sys.executable}" {BUILD}\n'
+              '(from this folder; meanwhile the page opens in your browser)', file=sys.stderr)
+        return 2
+    base = (args.url or chat_url(ROOT / 'settings.json')).rstrip('/')
+    if not reachable(base):
+        print(f'OpenAmika is not answering at {base}: start her first (launch.py --pet opens this window when she is '
+              'up), or pass --url.', file=sys.stderr)
+        return 1
+    become(native_command(args, base))
+    return 1                             # not reached: exec either replaced this process or raised
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split('\n\n')[0])
     ap.add_argument('--url', help='the web UI address (default: http://localhost:<settings.json chat_port>)')
@@ -588,8 +651,10 @@ def main(argv=None) -> int:
                     help='preserve whether spoken replies were enabled in the page')
     ap.add_argument('--close-with', type=int, metavar='PID', help='close the window when this process ends')
     args = ap.parse_args(argv)
+    if sys.platform == 'darwin':
+        return open_native(args)
     if os.name != 'nt':
-        print('Her desktop pet window is Windows-only for now: open the page in your browser instead.', file=sys.stderr)
+        print('Her desktop pet window is for Windows and macOS: open the page in your browser instead.', file=sys.stderr)
         return 2
     try:
         import webview
