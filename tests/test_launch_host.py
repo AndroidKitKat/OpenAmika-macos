@@ -49,6 +49,15 @@ def test_a_path_written_the_windows_way_is_read_the_macos_way(written, read):
     assert launch.WindowsHost().native_path(written) == written            # Windows reads what was written
 
 
+@posix_only
+def test_a_venv_python_that_links_out_of_the_folder_is_shown_as_written(tmp_path, monkeypatch):
+    monkeypatch.setattr(launch, "ROOT", tmp_path)
+    (tmp_path / "envs" / "brain" / "bin").mkdir(parents=True)
+    (tmp_path / "envs" / "brain" / "bin" / "python").symlink_to(sys.executable)
+    assert launch.shown(tmp_path / "envs" / "brain" / "bin" / "python") == "envs/brain/bin/python"
+    assert launch.shown("/usr/bin/true") == "/usr/bin/true"
+
+
 def test_settings_paths_resolve_to_the_venv_layout_of_this_platform():
     got = launch.resolve(r"envs\brain\Scripts\python.exe")
     want = r"envs\brain\Scripts\python.exe" if os.name == "nt" else "envs/brain/bin/python"

@@ -1411,11 +1411,14 @@ AVATAR_MODELS = ROOT / 'avatar' / 'models'
 
 
 def shown(path):
-    """A path as the person types it: relative to this folder when it is inside it."""
-    try:
-        return str(Path(path).resolve().relative_to(ROOT))
-    except (ValueError, OSError):
-        return str(path)
+    """A path as the person types it: relative to this folder when it is inside it (a macOS venv's bin/python is a
+    link out of the folder, so the path as written counts too)."""
+    for inside in (lambda: Path(path).resolve(), lambda: Path(os.path.abspath(path))):
+        try:
+            return str(inside().relative_to(ROOT))
+        except (ValueError, OSError):
+            pass
+    return str(path)
 
 
 def setup_tts_command(cfg):
