@@ -3,12 +3,15 @@
 # SPDX-License-Identifier: MIT
 """Set up OpenAmika's core on this PC: her brain, her ears (speech recognition), her memory (the embedder) and her eyes
 (the camera), with the models they load, settings.json and brain/.env. Her voice and her Live2D model come next, from
-scripts/setup_tts.py. Windows runs this through scripts/setup_windows.ps1, which finds Python 3.11 first.
+scripts/setup_tts.py. Windows runs this through scripts/setup_windows.ps1, macOS through scripts/setup_macos.sh; both
+find Python 3.11 first.
 
     powershell -ExecutionPolicy Bypass -File scripts\\setup_windows.ps1   # Windows (finds Python 3.11, runs this)
+    sh scripts/setup_macos.sh                                            # macOS on Apple Silicon (Metal)
     py -3.11 scripts\\setup_core.py                                      # the same, by hand
-    ... --cpu            no NVIDIA GPU: CPU builds (speech recognition and memory run on the CPU, slower)
-    ... --vision on|off  her eyes (the camera): auto (default) installs them when the GPU has 16 GB or more
+    ... --cpu            the CPU even with a GPU (speech recognition and memory run slower)
+    ... --vision on|off  her eyes (the camera): auto (default) installs them when the GPU has 16 GB or more (on Apple
+                         Silicon: unified memory)
     ... --check          report what is installed and what is missing; change nothing
     ... --reinstall      run every pip step again
     ... --no-token-prompt  do not ask for a Hugging Face token
@@ -21,8 +24,8 @@ next runs and scripts/setup_tts.py use it too; one already set (HF_TOKEN, or a s
 What it makes, all inside this folder and all git-ignored:
 
     envs/brain     Python 3.11 venv + brain/requirements.txt: the brain and the launcher (no GPU)
-    envs/speech    + torch/torchaudio (CUDA 12.8) + speech/requirements.txt: speech recognition, every web page, the
-                   Discord/Telegram service
+    envs/speech    + torch/torchaudio (CUDA 12.8; PyPI's Metal build on macOS) + speech/requirements.txt: speech
+                   recognition, every web page, the Discord/Telegram service
     envs/embed     + torch + brain/requirements-embedder.txt: her memory's embedder (BAAI/bge-m3)
     envs/vision    + torch + vision/requirements.txt: her eyes (Qwen3-VL-2B); only with --vision on / a 16 GB GPU
     speech/models/ SenseVoiceSmall (~940 MB) by scripts/download_sensevoice.py, every file pinned by SHA-256
@@ -78,8 +81,19 @@ ENVS = ROOT / "envs"
 # needs torchvision: transformers' Qwen3-VL processors and qwen-vl-utils import it).
 TORCH_VERSION = "2.10.0"
 TORCH_PINS = {"torch": TORCH_VERSION, "torchaudio": "2.10.0", "torchvision": "0.25.0"}
-TORCH_INDEX = {"cuda": "https://download.pytorch.org/whl/cu128", "cpu": "https://download.pytorch.org/whl/cpu"}
-TORCH_LOCAL = {"cuda": "+cu128", "cpu": "+cpu", "mac": ""}
+# The torch build an environment gets: (its PyTorch index, None for PyPI; the local version tag pip reports). macOS has
+# one arm64 build on PyPI, CPU and Metal in one wheel (for --cpu too); elsewhere the CPU build is a build of its own.
+TORCH_BUILDS = {"cu128": ("https://download.pytorch.org/whl/cu128", "+cu128"),
+                "cpu": ("https://download.pytorch.org/whl/cpu", "+cpu"),
+                "pypi": (None, "")}
+# Where her ears, memory and eyes run (find_device: an NVIDIA GPU, else an Apple Silicon GPU through Metal, else the
+# CPU), and what settings.json says for it: speech_device, the embedder's device and dtype, the vision device. fp16
+# runs on Metal as it does on CUDA; the CPU computes in fp32.
+DEVICE_SETTINGS = {
+    "cuda": {"speech_device": "cuda:0", "embedder": {"device": "cuda", "dtype": "fp16"}, "vision": {"device": "cuda"}},
+    "mps": {"speech_device": "mps", "embedder": {"device": "mps", "dtype": "fp16"}, "vision": {"device": "mps"}},
+    "cpu": {"speech_device": "cpu", "embedder": {"device": "cpu", "dtype": "fp32"}, "vision": {"device": "cpu"}},
+}
 VISION_MIN_MIB = 15000        # "auto" gives her eyes to cards of 16 GB and more: next to her ears, memory and voice
                               # (~6 GB with their CUDA contexts) the vision model needs ~4.3 GB more
 EMBED_MODEL_DEFAULT = "BAAI/bge-m3"
@@ -90,13 +104,15 @@ SETTINGS_ENVS = {"brain_python": ("brain", "brain"), "speech_python": ("speech",
                  "embedder.python": ("embed", "memory (embedder)"), "vision.python": ("vision", "vision (her eyes)")}
 TORCH_DISTS = ("torch", "torchaudio", "torchvision")   # installed from the PyTorch index only (ensure_torch)
 HF_TOKEN_PAGE = "https://huggingface.co/settings/tokens"
+HF_TOKEN_SET = '$env:HF_TOKEN = "hf_..."' if IS_WIN else "export HF_TOKEN=hf_..."
 # GitHub's "Download ZIP" and the release zips unpack into a folder of that name inside a folder of that name:
 # OpenAmika-main\OpenAmika-main, OpenAmika-1.0.0\OpenAmika-1.0.0
 ZIP_FOLDER = re.compile(r"OpenAmika-(main|master|v?\d+(\.\d+)*[\w.+-]*)", re.IGNORECASE)
 PYTHON_NEEDED = ("OpenAmika needs Python 3.11 (3.12 works too): install 3.11 from "
-                 "https://www.python.org/downloads/release/python-3119/ (tick \"Add python.exe to PATH\"), open a new "
-                 "window and run this again. Python 3.13 and newer cannot run her voice server: it needs numpy 1.26.4 "
-                 "(GPT-SoVITS pins numpy<2), which has no wheels for them")
+                 + ("Homebrew (brew install python@3.11) or uv (uv python install 3.11)" if IS_MAC else
+                    "https://www.python.org/downloads/release/python-3119/ (tick \"Add python.exe to PATH\")")
+                 + ", open a new window and run this again. Python 3.13 and newer cannot run her voice server: it needs "
+                 "numpy 1.26.4 (GPT-SoVITS pins numpy<2), which has no wheels for them")
 
 # name, folder under envs/, requirements, torch packages, modules that must import
 ENV_SPECS = {
@@ -142,15 +158,18 @@ if "torch" in out:
     out["_cuda"] = torch.version.cuda or ""
     out["_cuda_ok"] = bool(torch.cuda.is_available())
     out["_gpu"] = torch.cuda.get_device_name(0) if torch.cuda.is_available() else ""
+    mps = getattr(torch.backends, "mps", None)
+    out["_mps_ok"] = bool(mps is not None and mps.is_available())
 print("PROBE " + json.dumps({"ok": out, "bad": bad, "broken": broken}))
 """
 
 
 # ---- small helpers ----------------------------------------------------------------------------------------------
 def rel(path: Path) -> str:
-    """A path as settings.json and the messages write it: relative to this folder when it is inside it."""
+    """A path as settings.json and the messages write it: relative to this folder when it is inside it. Its last part
+    is not resolved: a venv's bin/python on macOS and Linux is a link to the Python it was made from, elsewhere."""
     try:
-        return str(path.resolve().relative_to(ROOT))
+        return str((path.parent.resolve() / path.name).relative_to(ROOT))
     except ValueError:
         return str(path)
 
@@ -201,17 +220,50 @@ def system_ram_mib(meminfo: Path = Path("/proc/meminfo")) -> int:
     return 0
 
 
+def apple_gpu() -> Optional[tuple[str, int]]:
+    """(chip, unified memory in MiB) on an Apple Silicon Mac whose Python runs natively (arm64: torch's Metal backend,
+    "mps"); None elsewhere, and for an x86_64 Python under Rosetta, which has no Metal build of torch."""
+    if not IS_MAC or platform.machine() != "arm64":
+        return None
+    try:
+        mib = int(base.sysctl("hw.memsize")) // (1 << 20)
+    except ValueError:
+        mib = 0
+    return base.sysctl("machdep.cpu.brand_string") or "Apple Silicon", mib
+
+
+def find_device(cpu: bool) -> tuple[str, Optional[tuple[str, int]]]:
+    """(a key of DEVICE_SETTINGS, (GPU name, its memory in MiB) or None): an NVIDIA GPU, else an Apple Silicon GPU,
+    else the CPU; --cpu takes the CPU whatever is there."""
+    if cpu:
+        return "cpu", None
+    gpu = gpu_info()
+    if gpu:
+        return "cuda", gpu
+    apple = apple_gpu()
+    return ("mps", apple) if apple else ("cpu", None)
+
+
+def torch_build(device: str) -> str:
+    """The key of TORCH_BUILDS for this device on this platform."""
+    if IS_MAC:
+        return "pypi"
+    return "cu128" if device == "cuda" else "cpu"
+
+
 def vision_wanted(mode: str, device: str, gpu: Optional[tuple[str, int]]) -> tuple[bool, str]:
-    """(install her eyes, why) for --vision auto|on|off."""
+    """(install her eyes, why) for --vision auto|on|off. Apple Silicon counts its unified memory, as the DGX Spark's
+    GB10 does (parse_gpu)."""
     if mode == "off":
         return False, "skipped (--vision off)"
     if mode == "on":
-        return True, "--vision on" + ("" if device == "cuda" else " (on the CPU: very slow)")
-    if device != "cuda" or gpu is None:
-        return False, "skipped: no NVIDIA GPU (her eyes need about 4.3 GB of VRAM; --vision on installs them anyway)"
+        return True, "--vision on" + (" (on the CPU: very slow)" if device == "cpu" else "")
+    if device == "cpu" or gpu is None:
+        return False, ("skipped: no GPU (an NVIDIA card or Apple Silicon; her eyes need about 4.3 GB of its memory; "
+                       "--vision on installs them anyway)")
     if gpu[1] < VISION_MIN_MIB:
         return False, (f"skipped: {gpu[0]} has {gpu[1] / 1024:.0f} GB and her eyes need about 4.3 GB more next to her "
-                       "ears, memory and voice (16 GB cards). --vision on installs them anyway; then set "
+                       "ears, memory and voice (16 GB and more). --vision on installs them anyway; then set "
                        "\"vision\": {\"enabled\": true} in settings.json")
     return True, f"{gpu[0]} has {gpu[1] / 1024:.0f} GB"
 
@@ -244,7 +296,8 @@ def torch_note(found: dict) -> str:
     if "torch" not in found["ok"]:
         return ""
     gpu = found["ok"].get("_gpu")
-    return f"; torch {found['ok']['torch']}, " + (f"CUDA OK on {gpu}" if gpu else "CPU")
+    seen = f"CUDA OK on {gpu}" if gpu else "Metal (mps) OK" if found["ok"].get("_mps_ok") else "CPU"
+    return f"; torch {found['ok']['torch']}, {seen}"
 
 
 def digest(*files: Path) -> str:
@@ -278,8 +331,11 @@ def caller_dir() -> Path:
 
 
 def caller_shell() -> str:
-    """'cmd', 'bash' (Git Bash / MSYS) or 'powershell' (the default): which form of cd the summary prints.
-    setup_windows.ps1 passes the name of the program that started it in OPENAMIKA_CALLER_SHELL."""
+    """'cmd', 'bash' (Git Bash / MSYS), 'powershell' (the default) or 'posix': which form of cd the summary prints.
+    setup_windows.ps1 passes the name of the program that started it in OPENAMIKA_CALLER_SHELL. Elsewhere every shell
+    takes the same cd line: 'posix'."""
+    if not IS_WIN:
+        return "posix"
     given = os.environ.get("OPENAMIKA_CALLER_SHELL", "").strip().lower()
     if given.startswith("cmd"):
         return "cmd"
@@ -373,7 +429,7 @@ def ask_hf_token(args: argparse.Namespace, ask=None, check=None) -> tuple[str, s
         return "OK ", f"from {where}: the model downloads run at full speed"
     if args.check or args.no_token_prompt or not console_input():
         return "-- ", (f"none (optional: Hugging Face may throttle the downloads without one; make a free Read token at "
-                       f"{HF_TOKEN_PAGE} and set $env:HF_TOKEN = \"hf_...\" before the setup)")
+                       f"{HF_TOKEN_PAGE} and set {HF_TOKEN_SET} before the setup)")
     print("\n[setup] Optional: a free Hugging Face token makes the model downloads much faster (without one,\n"
           "        Hugging Face can slow them to about 50 KB/s). Make one at " + HF_TOKEN_PAGE + "\n"
           "        (Create new token, type Read), copy it, paste it here (right-click or Ctrl+V: it stays hidden)\n"
@@ -451,19 +507,23 @@ def ensure_torch(vpy: Path, folder: Path, packages: tuple[str, ...], device: str
     environment needs no torch."""
     if not packages:
         return None
-    want = {p: f"{TORCH_PINS[p]}{TORCH_LOCAL[device]}" for p in packages}
+    build = torch_build(device)
+    index, local = TORCH_BUILDS[build]
+    want = {p: f"{TORCH_PINS[p]}{local}" for p in packages}
     found = probe(vpy, list(packages))
     have = found["ok"]
     good = all(have.get(p, "").split("+")[0] == TORCH_PINS[p] for p in packages)
-    if device == "cuda":
+    if build == "cu128":
         good = good and str(have.get("_cuda") or "").startswith("12.8")
-    elif device == "cpu":
+    else:
         good = good and not have.get("_cuda")
     damaged = [p for p in packages if p in found.get("broken", {}) and not too_long_hint(found["bad"].get(p, ""))]
     if not good or reinstall:
+        size = {"cu128": "CUDA 12.8; about 3 GB", "cpu": "CPU; about 0.2 GB",
+                "pypi": "Apple Silicon, CPU and Metal; about 0.1 GB"}[build]
         log(f"installing {' + '.join(f'{p} {want[p]}' for p in packages)} into {rel(folder)} "
-            f"({'CUDA 12.8' if device == 'cuda' else device}; about 3 GB, downloaded once for every environment)")
-        idx = [] if device == "mac" else ["--index-url", TORCH_INDEX[device]]
+            f"({size}, downloaded once for every environment)")
+        idx = ["--index-url", index] if index else []
         base.pip(vpy, *idx, *(f"{p}=={want[p]}" for p in packages))
         # installed but damaged, or --reinstall: pip calls the build satisfied, so put the same files in place again
         redo = list(dict.fromkeys(damaged + ([p for p in packages if p in have] if reinstall else [])))
@@ -518,6 +578,9 @@ def ensure_env(key: str, base_py: list[str], device: str, args: argparse.Namespa
     if device == "cuda" and "torch" in torch_pkgs and not found["ok"].get("_cuda_ok"):
         raise SetupError(f"{rel(vpy)}: torch {found['ok'].get('torch')} does not see the GPU (CUDA): update the NVIDIA "
                          "driver (https://www.nvidia.com/drivers), then run this script again; or run it with --cpu")
+    if device == "mps" and "torch" in torch_pkgs and not found["ok"].get("_mps_ok"):
+        raise SetupError(f"{rel(vpy)}: torch {found['ok'].get('torch')} does not see the Apple GPU (Metal, mps): it needs "
+                         "macOS 14 or newer and an arm64 Python (not one under Rosetta); or run this script with --cpu")
     row("OK ", ROW_NAMES[key], f"{rel(vpy)} ({how}{torch_note(found)})")
     return vpy
 
@@ -642,8 +705,8 @@ def ensure_hf_model(label: str, vpy: Path, folder: Path, repo: str, cmd: list[st
 # ---- settings.json and brain/.env ---------------------------------------------------------------------------------
 def settings_from_example(device: str, vision_on: bool) -> dict:
     """settings.example.json with this machine's environments and device: the interpreters found (a venv's or a conda
-    environment's), her voice server's venv in this platform's layout, the CPU instead of CUDA without an NVIDIA GPU,
-    and her eyes on when they were installed."""
+    environment's), her voice server's venv in this platform's layout, each service's device (DEVICE_SETTINGS), and
+    her eyes on when they were installed."""
     cfg = json.loads((ROOT / "settings.example.json").read_text(encoding="utf-8-sig"))
     cfg["brain_python"] = rel(env_python(ENVS / "brain"))
     cfg["speech_python"] = rel(env_python(ENVS / "speech"))
@@ -654,10 +717,10 @@ def settings_from_example(device: str, vision_on: bool) -> dict:
         engine = ROOT / "vendor" / "tts-engine"
         tts["command"][0] = rel(env_python(engine / ".venv"))
         tts["cwd"] = rel(engine)
-    if device == "cpu":
-        cfg["speech_device"] = "cpu"
-        cfg["embedder"].update(device="cpu", dtype="fp32")
-        cfg["vision"]["device"] = "cpu"
+    chosen = DEVICE_SETTINGS[device]
+    cfg["speech_device"] = chosen["speech_device"]
+    cfg["embedder"].update(chosen["embedder"])
+    cfg["vision"].update(chosen["vision"])
     cfg["vision"]["enabled"] = bool(vision_on)
     return cfg
 
@@ -709,7 +772,7 @@ def ensure_settings(device: str, vision_on: bool, args: argparse.Namespace) -> N
             raise SetupError("settings.json is not created yet: run this script without --check")
         cfg = settings_from_example(device, vision_on)
         path.write_text(json.dumps(cfg, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-        row("OK ", "settings.json", f"created from settings.example.json (interpreters in envs\\, speech on "
+        row("OK ", "settings.json", f"created from settings.example.json (interpreters in envs{os.sep}, speech on "
                                     f"{cfg['speech_device']}, vision {'on' if vision_on else 'off'})")
         return
     try:
@@ -774,16 +837,19 @@ def ensure_env_file(args: argparse.Namespace) -> None:
         row("OK ", "brain/.env", f"{made}OpenRouter key set (...{key[-4:]})")
     else:
         row("-- ", "brain/.env", f"{made}no OpenRouter key yet: the first-run wizard on the Use page takes it (or put it "
-                                 "after OPENROUTER_API_KEY= in brain\\.env); fully local with Ollama needs none")
+                                 f"after OPENROUTER_API_KEY= in {os.path.join('brain', '.env')}); fully local with "
+                                 "Ollama needs none")
 
 
 # ---- main -------------------------------------------------------------------------------------------------------
 def main(argv: Optional[list[str]] = None) -> int:
     ap = argparse.ArgumentParser(description="Set up OpenAmika's brain, ears, memory and eyes (her voice and Live2D model: "
                                              "scripts/setup_tts.py)")
-    ap.add_argument("--cpu", action="store_true", help="no NVIDIA GPU: CPU builds of torch; speech and memory run on the CPU")
+    ap.add_argument("--cpu", action="store_true", help="the CPU even with a GPU (NVIDIA or Apple Silicon): speech and "
+                                                       "memory run slower")
     ap.add_argument("--vision", choices=("auto", "on", "off"), default="auto",
-                    help="her eyes (the camera, Qwen3-VL-2B, ~4.3 GB of VRAM): auto installs them on a GPU with 16 GB or more")
+                    help="her eyes (the camera, Qwen3-VL-2B, ~4.3 GB of GPU memory): auto installs them on a GPU with "
+                         "16 GB or more")
     ap.add_argument("--python", default=None, help="the Python 3.11 to make the environments from (default: this one, "
                                                      "py -3.11, python3.11; then 3.12)")
     ap.add_argument("--check", action="store_true", help="report what is installed and what is missing; change nothing")
@@ -827,14 +893,20 @@ def main(argv: Optional[list[str]] = None) -> int:
             except SetupError as e:
                 row("!! ", "Python", str(e) if args.python else PYTHON_NEEDED)
                 steps.failed.append("Python")
-        gpu = None if args.cpu else gpu_info()
-        device = "mac" if IS_MAC and not args.cpu else ("cuda" if gpu else "cpu")
-        if gpu:
+        device, gpu = find_device(args.cpu)
+        if device == "cuda":
             row("OK ", "GPU", f"{gpu[0]}, {gpu[1] / 1024:.0f} GB: CUDA 12.8 builds")
-        elif not IS_MAC:
-            row("-- ", "GPU", "CPU builds (--cpu): speech recognition and memory run on the CPU, slower" if args.cpu else
-                "no NVIDIA GPU found (nvidia-smi): CPU builds, so speech recognition and memory run on the CPU, slower. "
-                "With an NVIDIA card, install its driver and run this script again")
+        elif device == "mps":
+            row("OK ", "GPU", f"{gpu[0]}, {gpu[1] / 1024:.0f} GB unified memory: her ears, memory and eyes run on its "
+                              "GPU (Metal, mps)")
+        elif args.cpu:
+            row("-- ", "GPU", "the CPU (--cpu): speech recognition and memory run on the CPU, slower")
+        elif IS_MAC:
+            row("-- ", "GPU", f"no Apple Silicon GPU for this Python ({platform.machine()}): speech recognition and memory "
+                              "run on the CPU, slower. On an Apple Silicon Mac, use an arm64 Python (not one under Rosetta)")
+        else:
+            row("-- ", "GPU", "no NVIDIA GPU found (nvidia-smi): CPU builds, so speech recognition and memory run on the "
+                              "CPU, slower. With an NVIDIA card, install its driver and run this script again")
         vision_on, why = vision_wanted(args.vision, device, gpu)
         if args.check:      # check what is there: her eyes count when installed, switched on, or asked for
             why = ("not installed yet: this script installs them on this GPU" if vision_on else

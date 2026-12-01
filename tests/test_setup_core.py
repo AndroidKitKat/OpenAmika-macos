@@ -66,6 +66,131 @@ def test_her_eyes_need_a_16_gb_card_unless_asked():
     assert core.vision_wanted("off", "cuda", big) == (False, "skipped (--vision off)")
 
 
+# ---- where her ears, memory and eyes run: an NVIDIA GPU, else Apple Silicon (Metal), else the CPU -----------------
+def apple_silicon(monkeypatch, chip="Apple M1", mib=16384, machine="arm64"):
+    """This process on a Mac with that chip and memory, its Python built for `machine`."""
+    monkeypatch.setattr(core, "IS_MAC", True)
+    monkeypatch.setattr(core, "IS_WIN", False)
+    monkeypatch.setattr(core.platform, "machine", lambda: machine)
+    values = {"hw.memsize": str(mib << 20), "machdep.cpu.brand_string": chip}
+    monkeypatch.setattr(core.base, "sysctl", lambda name: values.get(name, ""))
+
+
+def test_the_device_is_cuda_then_metal_then_the_cpu(monkeypatch):
+    nvidia = ("NVIDIA GeForce RTX 5080", 16303)
+    monkeypatch.setattr(core, "gpu_info", lambda: nvidia)
+    apple_silicon(monkeypatch)
+    assert core.find_device(cpu=False) == ("cuda", nvidia)                 # an eGPU-era Mac or a PC: CUDA first
+    monkeypatch.setattr(core, "gpu_info", lambda: None)
+    assert core.find_device(cpu=False) == ("mps", ("Apple M1", 16384))
+    assert core.find_device(cpu=True) == ("cpu", None)                     # --cpu: the CPU whatever is there
+    apple_silicon(monkeypatch, machine="x86_64")                           # a Python under Rosetta: no Metal torch
+    assert core.find_device(cpu=False) == ("cpu", None)
+    monkeypatch.setattr(core, "IS_MAC", False)
+    assert core.find_device(cpu=False) == ("cpu", None)
+
+
+def test_a_16_gb_mac_gets_her_eyes_and_an_8_gb_one_is_told_why_not():
+    assert core.vision_wanted("auto", "mps", ("Apple M1", 16384)) == (True, "Apple M1 has 16 GB")
+    on, why = core.vision_wanted("auto", "mps", ("Apple M2", 8192))
+    assert on is False and "8 GB" in why and "--vision on" in why
+    assert core.vision_wanted("on", "mps", ("Apple M2", 8192)) == (True, "--vision on")
+
+
+@pytest.mark.parametrize("device, speech, embedder, vision", [
+    ("cuda", "cuda:0", {"device": "cuda", "dtype": "fp16"}, "cuda"),
+    ("mps", "mps", {"device": "mps", "dtype": "fp16"}, "mps"),
+    ("cpu", "cpu", {"device": "cpu", "dtype": "fp32"}, "cpu"),
+])
+def test_settings_name_the_device_of_each_service(checkout, device, speech, embedder, vision):
+    cfg = core.settings_from_example(device, vision_on=True)
+    assert cfg["speech_device"] == speech and cfg["vision"]["device"] == vision
+    assert {k: cfg["embedder"][k] for k in embedder} == embedder
+
+
+@pytest.mark.parametrize("is_mac, device, index, version", [
+    (False, "cuda", ["--index-url", "https://download.pytorch.org/whl/cu128"], "2.10.0+cu128"),
+    (False, "cpu", ["--index-url", "https://download.pytorch.org/whl/cpu"], "2.10.0+cpu"),
+    (True, "mps", [], "2.10.0"),             # PyPI's arm64 wheel carries Metal; the PyTorch index has no +mps build
+    (True, "cpu", [], "2.10.0"),             # the same wheel: macOS has no CPU-only build
+])
+def test_torch_comes_from_the_build_for_this_platform(tmp_path, monkeypatch, is_mac, device, index, version):
+    monkeypatch.setattr(core, "IS_MAC", is_mac)
+    monkeypatch.setattr(core, "probe", lambda vpy, modules: {"ok": {}, "bad": {}, "broken": {}})
+    calls = []
+    monkeypatch.setattr(core.base, "pip", lambda vpy, *args: calls.append(list(args)))
+    cons = core.ensure_torch(tmp_path / "python", tmp_path, ("torch", "torchaudio"), device, reinstall=False)
+    assert calls == [index + [f"torch=={version}", f"torchaudio=={version}"]]
+    assert cons.read_text("utf-8") == f"torch=={version}\ntorchaudio=={version}\n"
+
+
+def test_a_mac_torch_already_in_place_is_kept(tmp_path, monkeypatch):
+    monkeypatch.setattr(core, "IS_MAC", True)
+    have = {"torch": "2.10.0", "torchvision": "0.25.0", "_cuda": "", "_mps_ok": True}
+    monkeypatch.setattr(core, "probe", lambda vpy, modules: {"ok": have, "bad": {}, "broken": {}})
+    monkeypatch.setattr(core.base, "pip", lambda vpy, *args: pytest.fail(f"pip ran: {args}"))
+    core.ensure_torch(tmp_path / "python", tmp_path, ("torch", "torchvision"), "mps", reinstall=False)
+
+
+@pytest.mark.parametrize("mps_ok", [True, False])
+def test_an_environment_for_metal_needs_a_torch_that_sees_it(checkout, monkeypatch, mps_ok):
+    make_envs(checkout, "embed")
+    vpy = core.env_python(checkout / "envs" / "embed")
+    monkeypatch.setattr(core, "make_env", lambda folder, base_py: (vpy, "existing"))
+    monkeypatch.setattr(core, "ensure_torch", lambda *a: None)
+    monkeypatch.setattr(core.base, "pip", lambda vpy, *args: None)
+    found = {"torch": "2.10.0", "_cuda": "", "_gpu": "", "_mps_ok": mps_ok, "sentence_transformers": "5.7",
+             "transformers": "5.22", "huggingface_hub": "1.33"}
+    monkeypatch.setattr(core, "probe", lambda vpy, modules: {"ok": found, "bad": {}, "broken": {}})
+    args = core.argparse.Namespace(check=False, reinstall=False)
+    if mps_ok:
+        core.ensure_env("memory", [], "mps", args)
+        assert rows()["memory (embedder)"][0] == "OK" and "torch 2.10.0, Metal (mps) OK" in rows()["memory (embedder)"][1]
+    else:
+        with pytest.raises(core.SetupError, match="does not see the Apple GPU"):
+            core.ensure_env("memory", [], "mps", args)
+
+
+def test_a_first_run_on_apple_silicon_writes_metal_settings(checkout, monkeypatch):
+    def make_env(key, base_py, device, args):
+        folder = core.ENV_SPECS[key][0]
+        make_envs(checkout, folder)
+        core.row("OK ", core.ROW_NAMES[key], f"{folder} on {device}")
+        return core.env_python(core.ENVS / folder)
+
+    monkeypatch.setattr(core, "ensure_env", make_env)
+    monkeypatch.setattr(core.base, "find_base_python", lambda explicit: (["python3.11"], (3, 11, 9)))
+    monkeypatch.setattr(core, "gpu_info", lambda: None)
+    apple_silicon(monkeypatch)
+    monkeypatch.setattr(core, "ensure_speech_model", lambda args: core.row("OK ", "speech model", "verified"))
+    monkeypatch.setattr(core, "ensure_hf_model", lambda label, vpy, folder, repo, *rest: core.row("OK ", label, repo))
+    with contextlib.redirect_stdout(io.StringIO()) as out:
+        rc = core.main(["--no-token-prompt"])
+    got = rows()
+    assert rc == 0, out.getvalue()
+    assert got["GPU"][0] == "OK" and "Apple M1, 16 GB unified memory" in got["GPU"][1] and "mps" in got["GPU"][1]
+    assert got["speech recognition"] == ("OK", "speech on mps") and got["vision (her eyes)"] == ("OK", "vision on mps")
+    cfg = json.loads((checkout / "settings.json").read_text("utf-8"))
+    assert (cfg["speech_device"], cfg["embedder"]["device"], cfg["embedder"]["dtype"]) == ("mps", "mps", "fp16")
+    assert cfg["vision"] == {**cfg["vision"], "enabled": True, "device": "mps"}
+    assert Path(cfg["speech_python"]).parts == ("envs", "speech", "bin", "python")
+
+
+def test_a_venv_python_that_links_to_its_base_python_is_still_named_inside_envs(checkout, tmp_path):
+    """macOS and Linux venvs make bin/python a link to the Python they came from; settings.json must name the
+    environment's own path, relative, not the base Python's or an absolute one."""
+    base_python = tmp_path / "base" / "python3.11"
+    base_python.parent.mkdir()
+    base_python.write_bytes(b"")
+    link = checkout / "envs" / "speech" / "bin" / "python"
+    link.parent.mkdir(parents=True)
+    try:
+        link.symlink_to(base_python)
+    except OSError:
+        pytest.skip("this system does not let the user make symbolic links")
+    assert Path(core.rel(link)).parts == ("envs", "speech", "bin", "python")
+
+
 def test_settings_point_at_the_new_environments(checkout):
     cfg = core.settings_from_example("cuda", vision_on=True)
     venv = ["Scripts", "python.exe"] if core.IS_WIN else ["bin", "python"]
@@ -253,6 +378,46 @@ def test_the_windows_entry_point_takes_3_11_then_3_12_and_passes_the_callers_fol
     assert "numpy 1.26.4" in text
 
 
+def fake_python(folder: Path, name: str, version: str, machine: str) -> None:
+    """An executable `name` that answers setup_macos.sh's version question and otherwise says how it was run."""
+    exe = folder / name
+    exe.write_text("#!/bin/sh\n"
+                   f'if [ "$1" = "-c" ]; then echo "{version} {machine}"; exit 0; fi\n'
+                   f'echo "RAN {name} $*"\n', encoding="ascii")
+    exe.chmod(0o755)
+
+
+def run_macos_entry_point(bin_dir: Path, *args: str):
+    import subprocess
+    return subprocess.run(["/bin/sh", str(ROOT / "scripts" / "setup_macos.sh"), *args], capture_output=True, text=True,
+                          cwd=str(bin_dir), timeout=60,
+                          env={"PATH": f"{bin_dir}:/usr/bin:/bin:/usr/sbin", "HOME": str(bin_dir), "SHELL": "/bin/zsh"})
+
+
+def test_the_macos_entry_point_parses_and_hands_every_option_on():
+    text = (ROOT / "scripts" / "setup_macos.sh").read_text("ascii")
+    assert "for want in 3.11 3.12" in text and "numpy 1.26.4" in text
+    assert text.index("caller_dir=$(pwd)") < text.index('cd "$root"')
+    assert 'export OPENAMIKA_CALLER_DIR="$caller_dir"' in text
+    assert 'scripts/setup_core.py" "$@"' in text
+    import subprocess
+    assert subprocess.run(["sh", "-n", str(ROOT / "scripts" / "setup_macos.sh")]).returncode == 0
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="setup_macos.sh asks this Mac's sysctl for its architecture")
+def test_the_macos_entry_point_takes_a_native_3_11_then_3_12(tmp_path):
+    import platform
+    native = "arm64" if platform.processor() == "arm" or platform.machine() == "arm64" else platform.machine()
+    fake_python(tmp_path, "python3.11", "3.11", "x86_64" if native == "arm64" else "arm64")   # the wrong architecture
+    fake_python(tmp_path, "python3.12", "3.12", native)
+    p = run_macos_entry_point(tmp_path, "--check", "--vision", "off")
+    assert p.returncode == 0, p.stdout + p.stderr
+    assert "RAN python3.12 -X utf8 " in p.stdout and p.stdout.rstrip().endswith("setup_core.py --check --vision off")
+    fake_python(tmp_path, "python3.11", "3.11", native)
+    p = run_macos_entry_point(tmp_path)
+    assert "RAN python3.11 -X utf8 " in p.stdout
+
+
 # ---- the window it runs in: the ZIP's nested folder, another folder, another shell ---------------------------------
 def test_the_inner_folder_of_a_github_zip_is_recognised():
     for name in ("OpenAmika-main", "OpenAmika-1.0.0", "openamika-MAIN", "OpenAmika-v1.2"):
@@ -273,12 +438,25 @@ def test_the_cd_line_suits_the_shell():
 def test_caller_shell_comes_from_the_windows_entry_point_or_git_bash(monkeypatch):
     for var in ("OPENAMIKA_CALLER_SHELL", "MSYSTEM"):
         monkeypatch.delenv(var, raising=False)
+    monkeypatch.setattr(core, "IS_WIN", True)
     assert core.caller_shell() == "powershell"
     monkeypatch.setenv("OPENAMIKA_CALLER_SHELL", "cmd.exe")
     assert core.caller_shell() == "cmd"
     monkeypatch.setenv("OPENAMIKA_CALLER_SHELL", "powershell.exe")
     monkeypatch.setenv("MSYSTEM", "MINGW64")
     assert core.caller_shell() == "bash"
+
+
+def test_a_mac_or_linux_terminal_gets_a_plain_cd_line_and_no_git_bash_note(monkeypatch, tmp_path):
+    """setup_macos.sh passes $SHELL (zsh, bash): on macOS that is no Git Bash, and its cd line needs no drive letter."""
+    monkeypatch.setattr(core, "IS_WIN", False)
+    monkeypatch.setenv("OPENAMIKA_CALLER_SHELL", "bash")
+    assert core.caller_shell() == "posix"
+    clone, elsewhere = tmp_path / "OpenAmika", tmp_path / "elsewhere"
+    clone.mkdir()
+    elsewhere.mkdir()
+    notes, cd = core.folder_notes(clone, elsewhere, core.caller_shell())
+    assert cd == f'cd "{clone}"' and len(notes) == 1 and "Git Bash" not in notes[0]
 
 
 def test_a_window_outside_her_folder_gets_the_exact_cd_line(tmp_path):
